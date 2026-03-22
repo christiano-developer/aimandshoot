@@ -21,13 +21,26 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
-from .audit import format_audit_events, format_cost_report, get_session_cost, query_audit
+from .audit import (
+    format_audit_events,
+    format_cost_report,
+    get_session_cost,
+    query_audit,
+)
 from .dashboard import parse_plan_for_dashboard
 from .orchestrator import Orchestrator, OrchestratorConfig
 from .plan_store import PlanStore
 from .snapshots import RollbackError, rollback_last, rollback_to
 
-load_dotenv()
+
+def _load_credentials():
+    global_env = Path.home() / ".config" / "aimandshoot" / ".env"
+    if global_env.exists():
+        load_dotenv(global_env)
+    load_dotenv(override=False)  # local .env as optional override
+
+
+_load_credentials()
 
 
 # ---------------------------------------------------------------------------
