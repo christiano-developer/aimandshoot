@@ -1,0 +1,28 @@
+# Secrets — never commit
+.env
+
+# Python runtime
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Virtual environment
+.venv/
+venv/
+
+# Package build artifacts
+dist/
+build/
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# aimandshoot runtime state (created when running the agent)
+.aimandshoot/
+plans/
+outcomes/
+
+
+migrate_to_package.py

@@ -1,0 +1,29 @@
+# aimandshoot configuration
+# All values have sensible defaults — override as needed per project.
+
+# Models
+architect_model: claude-opus-4-6
+builder_model: claude-sonnet-4-6
+
+# Budget (USD)
+budget_limit: 10.00
+alert_threshold: 7.00
+
+# Approval
+approval_mode: manual # manual | auto
+opus_always_manual: true # Opus plan updates always require manual approval
+
+# Token limits
+max_output_tokens: 4096
+
+# Test runner
+test_command: "python -m pytest tests/ -x -q"
+test_required: false # false = warn but don't block on test failure
+
+# File safety
+whitelist: [] # empty = allow all paths (add dirs to restrict)
+max_file_bytes: 1000000 # 1MB — writes above this require confirmation
+max_retries: 3 # escalate to Opus after this many failures
+
+# Dashboard
+dashboard_enabled: true

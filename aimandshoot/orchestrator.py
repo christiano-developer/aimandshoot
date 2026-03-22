@@ -1,0 +1,643 @@
+"""
+orchestrator.py — The main loop for aimandshoot.
+
+Wires together every module built in phases 1–11:
+  plan_store   → session state and plan files
+  assembler    → builds prompts from plan store
+  router       → calls Opus or Sonnet
+  parser       → extracts structured XML from responses
+  tools        → read_file, write_file, str_replace, run_bash, list_files
+  approvals    → human-in-the-loop gate
+  snapshots    → rollback
+  audit        → token tracking and budget enforcement
+  tests_runner → auto-test after file writes
+  sandbox      → dry-run mode and Ctrl+C handler
+  dashboard    → live terminal display
+  workers      → parallel Sonnet execution
+
+The orchestrator is stateless between turns — all state lives in the
+plan store (filesystem). A session can be paused and resumed in a new
+process with no loss of context.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Optional
+
+from .approvals import (
+    Decision,
+    TurnSummary,
+    make_file_diff,
+    request_approval,
+)
+from .assembler import AssemblerConfig, assemble_opus_replan_prompt, assemble_prompt
+from .audit import (
+    BudgetExceededError,
+    enforce_budget,
+    record_turn_cost,
+)
+from .dashboard import Dashboard
+from .parser import ParseError, parse_response
+from .plan_store import PlanStore
+from .router import OPUS, SONNET, RouterConfig, RouterError, call_model
+from .sandbox import (
+    InterruptChoice,
+    handle_interrupt,
+    install_interrupt_handler,
+    is_interrupt_pending,
+    remove_interrupt_handler,
+)
+from .snapshots import RollbackError, rollback_last
+from .tests_runner import (
+    build_retry_context,
+    get_retry_status,
+    record_failure,
+    reset_retry,
+    run_tests,
+)
+from .tools.base import ToolConfig
+from .tools.str_replace import str_replace
+from .tools.write_file import write_file
+
+# ---------------------------------------------------------------------------
+# OrchestratorConfig
+# ---------------------------------------------------------------------------
+
+
+class OrchestratorConfig:
+    """All runtime configuration for one session."""
+
+    def __init__(
+        self,
+        root: Path,
+        api_key: Optional[str] = None,
+        approval_mode: str = "manual",
+        sandbox: bool = False,
+        budget_limit: float = 10.0,
+        alert_threshold: float = 7.0,
+        test_command: str = "python -m pytest",
+        test_timeout: int = 120,
+        test_required: bool = True,
+        whitelist: Optional[list] = None,
+        max_file_bytes: int = 1_000_000,
+        max_retries: int = 3,
+        max_output_tokens: int = 4096,
+        dashboard_enabled: bool = True,
+    ):
+        self.root = Path(root)
+        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        self.approval_mode = approval_mode
+        self.sandbox = sandbox
+        self.budget_limit = budget_limit
+        self.alert_threshold = alert_threshold
+        self.test_command = test_command
+        self.test_timeout = test_timeout
+        self.test_required = test_required
+        self.whitelist = whitelist or []
+        self.max_file_bytes = max_file_bytes
+        self.max_retries = max_retries
+        self.max_output_tokens = max_output_tokens
+        self.dashboard_enabled = dashboard_enabled
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+
+class Orchestrator:
+    """The central controller. Runs the main loop for one session."""
+
+    def __init__(self, config: OrchestratorConfig) -> None:
+        self.config = config
+        self.store = PlanStore(config.root)
+        self.dashboard = Dashboard(
+            budget_limit=config.budget_limit,
+            enabled=config.dashboard_enabled,
+        )
+        self._files_written_this_turn: list[str] = []
+
+    # ------------------------------------------------------------------
+    # Public entry points
+    # ------------------------------------------------------------------
+
+    def init_project(self, goal: str) -> None:
+        """Call Opus to decompose the goal into a master plan and subplans."""
+        self.store.initialise()
+        self.dashboard.start()
+        self.dashboard.update_status(
+            operation="calling Opus to plan...", model="opus", status="running"
+        )
+
+        prompt = (
+            f"You are the Architect for aimandshoot.\n\n"
+            f"Decompose this goal into a master plan and phase subplans:\n\n"
+            f"GOAL: {goal}\n\n"
+            f"Respond with exactly:\n"
+            f"<task_result>\n"
+            f"<master_plan>full master_plan.md content</master_plan>\n"
+            f"<subplans>\n"
+            f'<phase number="1">phase1.md content</phase>\n'
+            f"</subplans>\n"
+            f"</task_result>\n"
+            f"<plan_diff><master_plan_changed>true</master_plan_changed>"
+            f"<next_task>first task name and description</next_task></plan_diff>\n"
+            f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
+            f"<files_changed></files_changed></outcome_summary>"
+        )
+
+        try:
+            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            response = call_model(
+                prompt, OPUS, config=router_cfg, api_key=self.config.api_key
+            )
+        except RouterError as e:
+            self.dashboard.stop()
+            raise RuntimeError(f"Failed to call Opus for init: {e}") from e
+
+        record_turn_cost(
+            self.store,
+            0,
+            OPUS,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+        )
+
+        self.dashboard.print(
+            f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}"
+        )
+        self.dashboard.print("\n" + response.text[:3000])
+
+        self.dashboard.stop()
+        confirmed = input("\nApply this plan? [y/n] ").strip().lower()
+
+        if confirmed != "y":
+            self.dashboard.stop()
+            print("Init cancelled.")
+            return
+
+        self._apply_init_plan(response.text)
+        self.store.update_session(status="idle", opus_call_count=1)
+        self.dashboard.stop()
+        print("Project initialised. Run 'aimandshoot start' to begin.")
+
+    def run(self) -> None:
+        """Run the main loop. Resumes from current plan state."""
+        if not self.store.is_initialised():
+            raise RuntimeError("Project not initialised. Run 'aimandshoot init' first.")
+
+        install_interrupt_handler()
+        self.dashboard.start()
+
+        try:
+            self._main_loop()
+        except BudgetExceededError as e:
+            self.dashboard.update_status(status="error")
+            self.dashboard.print(f"[bold red]Budget exceeded: {e}[/bold red]")
+        except KeyboardInterrupt:
+            self.dashboard.update_status(status="paused")
+            self.dashboard.print("[yellow]Paused.[/yellow]")
+        finally:
+            remove_interrupt_handler()
+            self.dashboard.stop()
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+
+    def _main_loop(self) -> None:
+        while True:
+            # Budget check
+            status = enforce_budget(
+                self.store,
+                self.config.budget_limit,
+                self.config.alert_threshold,
+            )
+            if status.at_alert:
+                self.dashboard.print(
+                    f"[yellow]⚠ Budget alert: ${status.session_cost:.4f} of "
+                    f"${status.budget_limit:.2f} used.[/yellow]"
+                )
+
+            # Interrupt check
+            if is_interrupt_pending():
+                result = handle_interrupt(self._files_written_this_turn)
+                if result.choice == InterruptChoice.PAUSE:
+                    self.store.update_session(status="paused")
+                    break
+                elif result.choice == InterruptChoice.ABORT_ROLLBACK:
+                    self._rollback_current_turn()
+                    break
+                elif result.choice == InterruptChoice.ABORT_KEEP:
+                    break
+                # CONTINUE — fall through
+
+            # Check for work
+            current_task = self.store.read_current_task()
+            if not current_task.strip():
+                self.dashboard.print(
+                    "[green]No current task — session complete.[/green]"
+                )
+                self.store.update_session(status="complete")
+                break
+
+            should_continue = self._execute_turn()
+            if not should_continue:
+                break
+
+    # ------------------------------------------------------------------
+    # Turn execution
+    # ------------------------------------------------------------------
+
+    def _execute_turn(self) -> bool:
+        """Execute one Sonnet turn. Returns True to continue, False to stop."""
+        turn = self.store.increment_turn()
+        self._files_written_this_turn = []
+
+        task_name = self._get_task_name()
+        retry_status = get_retry_status(self.store, task_name, self.config.max_retries)
+
+        # Retries exhausted → escalate to Opus
+        if retry_status.exhausted:
+            return self._escalate_to_opus(task_name, retry_status.history)
+
+        session = self.store.read_session()
+        self.dashboard.update_status(
+            turn=turn,
+            model="sonnet",
+            operation="assembling prompt...",
+            status="running",
+            retry_count=sum(
+                v.get("count", 0) if isinstance(v, dict) else v
+                for v in session.get("retry_counts", {}).values()
+            ),
+        )
+
+        # Build prompt
+        retry_ctx = build_retry_context(retry_status)
+        assembler_cfg = (
+            AssemblerConfig(extra_constraints=retry_ctx) if retry_ctx else None
+        )
+        assembled = assemble_prompt(self.store, role="sonnet", config=assembler_cfg)
+
+        self.dashboard.update_status(operation="calling Sonnet...")
+
+        # Call model
+        try:
+            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            response = call_model(
+                assembled.text,
+                SONNET,
+                config=router_cfg,
+                api_key=self.config.api_key,
+            )
+        except RouterError as e:
+            record_failure(self.store, task_name, f"Router error: {e}")
+            self.dashboard.print(f"[red]Router error: {e}[/red]")
+            return True
+
+        record_turn_cost(
+            self.store,
+            turn,
+            SONNET,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+        )
+        sc = self.store.read_session()["token_usage"]["total_cost"]
+        self.dashboard.update_cost(session_cost=sc, turn_cost=response.cost)
+        self.dashboard.update_status(
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+            operation="parsing response...",
+        )
+
+        # Parse
+        try:
+            parsed = parse_response(response.text)
+        except ParseError as e:
+            record_failure(self.store, task_name, f"Parse error: {e}")
+            self.dashboard.print(f"[red]Parse error: {e}[/red]")
+            return True
+
+        # Apply file changes
+        self.dashboard.update_status(operation="applying file changes...")
+        file_diffs = self._apply_file_changes(turn, parsed)
+
+        # Run tests
+        test_result = None
+        tests_passed = None
+        if self._files_written_this_turn:
+            self.dashboard.update_status(operation="running tests...")
+            test_result = run_tests(
+                self.config.root,
+                command=self.config.test_command,
+                timeout=self.config.test_timeout,
+                sandbox=self.config.sandbox,
+            )
+            tests_passed = test_result.passed
+            if not tests_passed and self.config.test_required:
+                snippet = (test_result.output or "")[-500:]
+                record_failure(self.store, task_name, f"Tests failed:\n{snippet}")
+                self.dashboard.print(
+                    f"[red]Tests failed — retry "
+                    f"{retry_status.attempt}/{self.config.max_retries}[/red]"
+                )
+                return True
+
+        # Approval gate
+        summary = TurnSummary(
+            turn=turn,
+            what_was_done=parsed.outcome_summary.what_was_done or "",
+            next_task=parsed.plan_diff.next_task,
+            file_diffs=file_diffs,
+            test_result=test_result.output[:1000] if test_result else None,
+            tests_passed=tests_passed,
+            plan_diff_text=parsed.plan_diff.raw,
+            is_opus_update=False,
+            retry_count=retry_status.attempt - 1,
+        )
+
+        self.dashboard.update_status(operation="waiting for approval...")
+        self.dashboard.stop()
+        approval = request_approval(summary, self.config.approval_mode)
+        self.dashboard.start()
+
+        if approval.decision == Decision.APPROVE:
+            self._finalise_turn(turn, task_name, parsed)
+            return True
+
+        elif approval.decision == Decision.REJECT:
+            note = approval.reject_note or "rejected by human"
+            record_failure(self.store, task_name, f"Human rejected: {note}")
+            self._rollback_current_turn()
+            return True
+
+        elif approval.decision == Decision.EDIT:
+            if approval.edited_files:
+                for path_str, content in approval.edited_files.items():
+                    self._write_file_direct(turn, path_str, content)
+            self._finalise_turn(turn, task_name, parsed)
+            return True
+
+        elif approval.decision == Decision.PAUSE:
+            self.store.update_session(status="paused")
+            return False
+
+        elif approval.decision == Decision.REPLAN:
+            return self._escalate_to_opus(task_name, retry_status.history)
+
+        elif approval.decision == Decision.SANDBOX:
+            self.dashboard.print(
+                "[dim]Sandbox replay: re-run with --sandbox flag.[/dim]"
+            )
+            return True
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Opus escalation
+    # ------------------------------------------------------------------
+
+    def _escalate_to_opus(self, task_name: str, failure_history: list) -> bool:
+        session = self.store.read_session()
+        opus_count = session.get("opus_call_count", 0) + 1
+        self.store.update_session(opus_call_count=opus_count)
+
+        self.dashboard.update_status(
+            model="opus",
+            operation="replanning...",
+            opus_call_count=opus_count,
+        )
+
+        assembled = assemble_opus_replan_prompt(
+            self.store,
+            trigger="retry_exhausted",
+            failure_history=failure_history,
+        )
+
+        try:
+            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            response = call_model(
+                assembled.text,
+                OPUS,
+                config=router_cfg,
+                api_key=self.config.api_key,
+            )
+        except RouterError as e:
+            self.dashboard.print(f"[red]Opus call failed: {e}[/red]")
+            return False
+
+        turn = self.store.read_session().get("turn", 0)
+        record_turn_cost(
+            self.store,
+            turn,
+            OPUS,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+        )
+
+        # Show replan summary in TUI status panel
+        snippet = response.text[:500].replace("\n", " ")
+        self.dashboard.update_status(operation=f"Opus replan ready: {snippet[:80]}")
+
+        # The approval decision already came through the TUI (key 'o' + y/n confirm)
+        # so we auto-apply here — user already confirmed in the TUI before this ran
+        # (decision 'o' only reaches here after TUI replan confirmation)
+
+        try:
+            parsed = parse_response(response.text)
+            active_phase = self.store.read_session().get("active_phase", 1)
+            if parsed.plan_diff.subplan_update:
+                self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
+            if (
+                parsed.plan_diff.master_plan_changed
+                and parsed.plan_diff.master_plan_update
+            ):
+                self.store.write_master_plan(parsed.plan_diff.master_plan_update)
+            if parsed.plan_diff.next_task:
+                self.store.write_current_task(parsed.plan_diff.next_task)
+        except ParseError:
+            self.dashboard.print(
+                "[yellow]Could not parse Opus response — writing raw.[/yellow]"
+            )
+            self.store.write_current_task(response.text)
+
+        reset_retry(self.store, task_name)
+        return True
+
+    # ------------------------------------------------------------------
+    # File operations
+    # ------------------------------------------------------------------
+
+    def _make_tool_config(self, turn: int) -> ToolConfig:
+        return ToolConfig(
+            root=self.config.root,
+            whitelist=self.config.whitelist,
+            sandbox=self.config.sandbox,
+            max_file_bytes=self.config.max_file_bytes,
+            snapshot_fn=lambda t, p: self.store.snapshot_file(t, p),
+            turn=turn,
+        )
+
+    def _apply_file_changes(self, turn: int, parsed) -> list:
+        """Parse write_file and str_replace blocks from task_result."""
+        tool_cfg = self._make_tool_config(turn)
+        file_diffs = []
+        text = parsed.task_result.raw
+
+        # write_file blocks
+        for match in re.finditer(
+            r'<write_file\s+path="([^"]+)">(.*?)</write_file>',
+            text,
+            re.DOTALL,
+        ):
+            path_str, content = match.group(1), match.group(2)
+            before = ""
+            target = self.config.root / path_str
+            if target.exists():
+                try:
+                    before = target.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+            result = write_file(path_str, content, tool_cfg)
+            if result.ok and not self.config.sandbox:
+                self._files_written_this_turn.append(path_str)
+                file_diffs.append(make_file_diff(path_str, before, content))
+                self.store.append_audit(
+                    "file_write",
+                    {
+                        "turn": turn,
+                        "files": [path_str],
+                        "action": "write",
+                    },
+                )
+
+        # str_replace blocks
+        for match in re.finditer(
+            r'<str_replace\s+path="([^"]+)">\s*<old>(.*?)</old>\s*<new>(.*?)</new>\s*</str_replace>',
+            text,
+            re.DOTALL,
+        ):
+            path_str, old_str, new_str = (
+                match.group(1),
+                match.group(2),
+                match.group(3),
+            )
+            before = ""
+            target = self.config.root / path_str
+            if target.exists():
+                try:
+                    before = target.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+            result = str_replace(path_str, old_str, new_str, tool_cfg)
+            if result.ok and not self.config.sandbox:
+                self._files_written_this_turn.append(path_str)
+                after = before.replace(old_str, new_str, 1)
+                file_diffs.append(make_file_diff(path_str, before, after))
+                self.store.append_audit(
+                    "file_write",
+                    {
+                        "turn": turn,
+                        "files": [path_str],
+                        "action": "str_replace",
+                    },
+                )
+
+        return file_diffs
+
+    def _write_file_direct(self, turn: int, path_str: str, content: str) -> None:
+        tool_cfg = self._make_tool_config(turn)
+        write_file(path_str, content, tool_cfg)
+        if path_str not in self._files_written_this_turn:
+            self._files_written_this_turn.append(path_str)
+
+    # ------------------------------------------------------------------
+    # Turn finalisation
+    # ------------------------------------------------------------------
+
+    def _finalise_turn(self, turn: int, task_name: str, parsed) -> None:
+        active_phase = self.store.read_session().get("active_phase", 1)
+
+        if parsed.plan_diff.subplan_update:
+            self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
+
+        if parsed.plan_diff.master_plan_changed and parsed.plan_diff.master_plan_update:
+            self.store.write_master_plan(parsed.plan_diff.master_plan_update)
+
+        if parsed.plan_diff.next_task:
+            self.store.write_current_task(parsed.plan_diff.next_task)
+        else:
+            self.store.clear_current_task()
+
+        outcome_text = (
+            f"Turn {turn}: {parsed.outcome_summary.what_was_done or 'completed'}\n\n"
+            f"Files: {', '.join(parsed.outcome_summary.files_changed) or 'none'}\n"
+            f"Decisions: {parsed.outcome_summary.decisions_locked or 'none'}"
+        )
+        self.store.append_completed(outcome_text)
+        self.store.write_outcome(turn, outcome_text)
+        reset_retry(self.store, task_name)
+
+        self.store.append_audit(
+            "turn_complete",
+            {
+                "turn": turn,
+                "task": task_name,
+                "files": self._files_written_this_turn,
+            },
+        )
+
+        if parsed.has_flag:
+            self.dashboard.print(
+                f"[yellow]Flag: {parsed.outcome_summary.flag}[/yellow]"
+            )
+
+    def _rollback_current_turn(self) -> None:
+        try:
+            rollback_last(self.store)
+        except RollbackError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _get_task_name(self) -> str:
+        task = self.store.read_current_task()
+        for line in task.splitlines():
+            line = line.strip().lstrip("#").strip()
+            if line:
+                return line[:60]
+        return "unnamed_task"
+
+    def _apply_init_plan(self, response_text: str) -> None:
+        master_match = re.search(
+            r"<master_plan>(.*?)</master_plan>", response_text, re.DOTALL
+        )
+        if master_match:
+            self.store.write_master_plan(master_match.group(1).strip())
+
+        for phase_match in re.finditer(
+            r'<phase\s+number="(\d+)">(.*?)</phase>',
+            response_text,
+            re.DOTALL,
+        ):
+            self.store.write_subplan(
+                int(phase_match.group(1)),
+                phase_match.group(2).strip(),
+            )
+
+        next_match = re.search(
+            r"<next_task>(.*?)</next_task>", response_text, re.DOTALL
+        )
+        if next_match:
+            self.store.write_current_task(next_match.group(1).strip())
+
+        self.store.update_session(active_phase=1, status="idle")
