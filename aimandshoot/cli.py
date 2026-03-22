@@ -214,6 +214,36 @@ def cmd_cost(args, root: Path) -> None:
     print(format_cost_report(sc))
 
 
+def cmd_configure(args, root: Path) -> None:
+    config_dir = Path.home() / ".config" / "aimandshoot"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    env_path = config_dir / ".env"
+
+    print("aimandshoot configure")
+    print("─────────────────────────────────────────")
+    if env_path.exists():
+        print(f"  Existing config found at {env_path}")
+        overwrite = input("  Overwrite? [y/N] ").strip().lower()
+        if overwrite != "y":
+            print("  Cancelled.")
+            return
+
+    key = input("  Anthropic API key (sk-ant-...): ").strip()
+    if not key:
+        print("  No key entered. Cancelled.")
+        return
+
+    provider = (
+        input("  Provider [anthropic/vertex] (default: anthropic): ").strip()
+        or "anthropic"
+    )
+
+    env_path.write_text(f"ANTHROPIC_API_KEY={key}\nPROVIDER={provider}\n")
+    os.chmod(env_path, 0o600)  # owner read/write only
+    print(f"\n  Saved to {env_path}")
+    print("  Run `aimandshoot init --goal '...'` to start a project.")
+
+
 # ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
@@ -256,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--limit", type=int, default=None)
 
     sub.add_parser("cost")
+    sub.add_parser("configure", help="Set API key and provider")
     return parser
 
 
@@ -274,6 +305,7 @@ def main() -> None:
         "history": cmd_history,
         "audit": cmd_audit,
         "cost": cmd_cost,
+        "configure": cmd_configure,
     }
     handler = dispatch.get(args.command)
     if handler:
