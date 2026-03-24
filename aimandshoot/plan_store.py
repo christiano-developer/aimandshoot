@@ -399,6 +399,9 @@ def _blank_session() -> dict:
         "turn": 0,
         "active_phase": None,
         "status": "idle",  # idle | running | paused | complete
+        "stack": "",
+        "test_command": "",
+        "protected": [],
         "approval_mode": "manual",  # manual | auto
         "opus_call_count": 0,
         "retry_counts": {},  # task_name -> retry count

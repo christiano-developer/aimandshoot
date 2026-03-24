@@ -241,15 +241,15 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     """Determine which provider to use."""
     if explicit:
         p = explicit.lower()
-        if p not in ("anthropic", "vertex"):
+        if p not in ("anthropic", "vertex", "mock"):
             raise RouterError(
-                f"Unknown provider '{explicit}'. Use 'anthropic' or 'vertex'."
+                f"Unknown provider '{explicit}'. Use 'anthropic', 'vertex', or 'mock'."
             )
         return p
 
     env = os.environ.get("PROVIDER", "").lower()
 
-    if explicit == "mock" or env == "mock":
+    if env == "mock":
         return "mock"
 
     if env in ("anthropic", "vertex"):
@@ -262,8 +262,8 @@ def _resolve_provider(explicit: Optional[str]) -> str:
         return "vertex"
 
     raise RouterError(
-        "Cannot determine provider. Set PROVIDER=anthropic or PROVIDER=vertex in .env, "
-        "or set ANTHROPIC_API_KEY / VERTEX_PROJECT_ID."
+        "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, "
+        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / VERTEX_PROJECT_ID."
     )
 
 
@@ -283,8 +283,6 @@ def _build_client(
         return anthropic.Anthropic(api_key=key)
 
     if provider == "mock":
-        import os
-
         mode = os.environ.get("MOCK_MODE", "realistic").lower()
         if mode == "dumb":
             from .mock_runner import DumbMockClient

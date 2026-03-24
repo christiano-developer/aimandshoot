@@ -7,26 +7,62 @@ Every write call goes through size_check() before writing.
 
 from __future__ import annotations
 
+import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-
 
 # ---------------------------------------------------------------------------
 # Default limits
 # ---------------------------------------------------------------------------
 
-MAX_FILE_BYTES = 1_000_000          # 1 MB — writes above this require confirmation
-DEFAULT_WHITELIST: list[str] = []   # empty = all paths allowed (set per project)
+MAX_FILE_BYTES = 1_000_000  # 1 MB — writes above this require confirmation
+DEFAULT_WHITELIST: list[str] = []  # empty = all paths allowed (set per project)
 DEFAULT_BLACKLIST = [
     "plans/",
     ".aimandshoot/",
+    ".env",
+    ".env.",  # matches .env.local, .env.production, etc.
 ]
+
+# ---------------------------------------------------------------------------
+# Secret file patterns — NEVER written by Sonnet, unconditional
+# ---------------------------------------------------------------------------
+
+NEVER_WRITE_PATTERNS: list[str] = [
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".env.development",
+    ".env.test",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa",
+    "id_ed25519",
+    "*.secret",
+    ".netrc",
+    ".npmrc",
+    "*.keystore",
+]
+
+
+def _matches_never_write(filename: str) -> bool:
+    """
+    Return True if filename matches any NEVER_WRITE_PATTERNS entry.
+    Also catches any file whose name starts with '.env' (belt-and-suspenders).
+    """
+    if filename.startswith(".env"):
+        return True
+    return any(fnmatch.fnmatch(filename, pat) for pat in NEVER_WRITE_PATTERNS)
 
 
 # ---------------------------------------------------------------------------
 # Result type returned by every tool
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class ToolResult:
@@ -39,6 +75,7 @@ class ToolResult:
     blocked:  True if the call was blocked by whitelist or size enforcement.
     metadata: Extra data the orchestrator may need (e.g. snapshot path, exit code).
     """
+
     ok: bool
     output: str = ""
     error: Optional[str] = None
@@ -50,6 +87,7 @@ class ToolResult:
 # ToolConfig — passed into every tool call
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class ToolConfig:
     """
@@ -59,24 +97,29 @@ class ToolConfig:
     whitelist:     Directories Sonnet is allowed to write to.
                    Empty list means no restriction (useful for tests).
     blacklist:     Directories Sonnet can never write to, regardless of whitelist.
+    protected:     User-defined paths (set at init time) that are never written.
+                   Stored in session.json and loaded at runtime.
     max_file_bytes: Maximum file size for writes without confirmation.
     sandbox:       If True, no filesystem changes are made — dry run only.
     snapshot_fn:   Callable(turn, path) -> None, called before every write.
                    Injected by the orchestrator. No-op if None.
     turn:          Current turn number, used for snapshot naming.
     """
+
     root: Path
     whitelist: list[str] = field(default_factory=list)
     blacklist: list[str] = field(default_factory=lambda: list(DEFAULT_BLACKLIST))
+    protected: list[str] = field(default_factory=list)
     max_file_bytes: int = MAX_FILE_BYTES
     sandbox: bool = False
-    snapshot_fn: Optional[object] = None   # callable(turn: int, path: Path) -> None
+    snapshot_fn: Optional[object] = None  # callable(turn: int, path: Path) -> None
     turn: int = 0
 
 
 # ---------------------------------------------------------------------------
 # Enforcement
 # ---------------------------------------------------------------------------
+
 
 def resolve(config: ToolConfig, path_str: str) -> Path:
     """
@@ -97,8 +140,11 @@ def whitelist_check(config: ToolConfig, path: Path) -> Optional[str]:
     Returns None if the path is allowed.
     Returns an error string if the path is blocked.
 
-    Blacklist is checked first (always enforced).
-    Whitelist is checked second (empty whitelist = allow all).
+    Check order:
+      1. NEVER_WRITE patterns  — unconditional, no user flag can override
+      2. Protected paths       — user-defined at init time
+      3. Blacklist             — built-in + .env variants
+      4. Whitelist             — only enforced when non-empty
     """
     # Resolve to relative string for matching
     try:
@@ -106,7 +152,18 @@ def whitelist_check(config: ToolConfig, path: Path) -> Optional[str]:
     except ValueError:
         return f"Path '{path}' is outside the project root — write blocked."
 
-    # Blacklist check — always enforced
+    # 1. NEVER_WRITE — unconditional secret file guard
+    if _matches_never_write(path.name):
+        return (
+            f"Path '{rel}' matches a secret file pattern — write permanently blocked."
+        )
+
+    # 2. Protected paths — user-defined at init time
+    for p in config.protected:
+        if rel.startswith(p.rstrip("/")):
+            return f"Path '{rel}' is protected — write blocked."
+
+    # 3. Blacklist — always enforced
     for blocked in config.blacklist:
         if rel.startswith(blocked.rstrip("/")):
             return (
@@ -114,7 +171,7 @@ def whitelist_check(config: ToolConfig, path: Path) -> Optional[str]:
                 "plan store and metadata are read-only for tools."
             )
 
-    # Whitelist check — only if whitelist is non-empty
+    # 4. Whitelist — only if non-empty
     if config.whitelist:
         allowed = any(rel.startswith(w.rstrip("/")) for w in config.whitelist)
         if not allowed:

@@ -18,6 +18,7 @@ import sys
 import threading
 from pathlib import Path
 
+import questionary
 import yaml
 from dotenv import load_dotenv
 
@@ -62,9 +63,9 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         sandbox=raw.get("sandbox", False),
         budget_limit=float(raw.get("budget_limit", 10.0)),
         alert_threshold=float(raw.get("alert_threshold", 7.0)),
-        test_command=raw.get("test_command", "python -m pytest"),
+        test_command=raw.get("test_command", ""),
         test_timeout=int(raw.get("test_timeout", 120)),
-        test_required=bool(raw.get("test_required", True)),
+        test_required=bool(raw.get("test_required", False)),
         whitelist=raw.get("whitelist", []),
         max_file_bytes=int(raw.get("max_file_bytes", 1_000_000)),
         max_retries=int(raw.get("max_retries", 3)),
@@ -82,7 +83,7 @@ def cmd_init(args, root: Path) -> None:
     """Init runs without TUI — it's a one-shot command."""
     config = load_config(root, {"sandbox": getattr(args, "sandbox", False)})
     orch = Orchestrator(config)
-    orch.init_project(args.goal)
+    orch.init_project(args.goal, stack=getattr(args, "stack", ""))
 
 
 def cmd_start(args, root: Path) -> None:
@@ -215,33 +216,83 @@ def cmd_cost(args, root: Path) -> None:
 
 
 def cmd_configure(args, root: Path) -> None:
+    """Provider-aware configure. Replaces the old key-only version."""
     config_dir = Path.home() / ".config" / "aimandshoot"
     config_dir.mkdir(parents=True, exist_ok=True)
     env_path = config_dir / ".env"
 
-    print("aimandshoot configure")
-    print("─────────────────────────────────────────")
+    print("\n  aimandshoot configure")
+    print("  " + "─" * 42 + "\n")
+
     if env_path.exists():
         print(f"  Existing config found at {env_path}")
-        overwrite = input("  Overwrite? [y/N] ").strip().lower()
-        if overwrite != "y":
+        overwrite = questionary.confirm("  Overwrite?", default=False).ask()
+        if not overwrite:
             print("  Cancelled.")
             return
+        print()
 
-    key = input("  Anthropic API key (sk-ant-...): ").strip()
-    if not key:
-        print("  No key entered. Cancelled.")
+    provider = questionary.select(
+        "  Provider?",
+        choices=["anthropic", "vertex", "mock"],
+        default="anthropic",
+    ).ask()
+    if provider is None:
         return
 
-    provider = (
-        input("  Provider [anthropic/vertex] (default: anthropic): ").strip()
-        or "anthropic"
-    )
+    env_lines = [f"PROVIDER={provider}"]
 
-    env_path.write_text(f"ANTHROPIC_API_KEY={key}\nPROVIDER={provider}\n")
-    os.chmod(env_path, 0o600)  # owner read/write only
-    print(f"\n  Saved to {env_path}")
-    print("  Run `aimandshoot init --goal '...'` to start a project.")
+    if provider == "anthropic":
+        key = questionary.password("  Anthropic API key (sk-ant-...):").ask()
+        if not key:
+            print("  No key entered. Cancelled.")
+            return
+        env_lines.append(f"ANTHROPIC_API_KEY={key}")
+
+    elif provider == "vertex":
+        import subprocess
+
+        try:
+            result = subprocess.run(
+                ["gcloud", "auth", "application-default", "print-access-token"],
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                print("\n  ✖ Google ADC not set up.")
+                print("  Run this first, then re-run aimandshoot configure:\n")
+                print("  gcloud auth application-default login\n")
+                return
+        except FileNotFoundError:
+            print("\n  ✖ gcloud CLI not found.")
+            print("  Install it from: https://cloud.google.com/sdk\n")
+            return
+
+        print("  ✔ Google ADC found.\n")
+        project_id = questionary.text("  Google Cloud project ID?").ask()
+        if not project_id:
+            print("  No project ID entered. Cancelled.")
+            return
+        region = questionary.text("  Vertex region?", default="us-east5").ask()
+        if region is None:
+            return
+        env_lines += [
+            f"VERTEX_PROJECT_ID={project_id}",
+            f"VERTEX_REGION={region}",
+        ]
+
+    elif provider == "mock":
+        mock_mode = questionary.select(
+            "  Mock mode?",
+            choices=["realistic", "dumb"],
+            default="realistic",
+        ).ask()
+        if mock_mode is None:
+            return
+        env_lines += [f"MOCK_MODE={mock_mode}", "MOCK_PROJECT_ROOT=."]
+
+    env_path.write_text("\n".join(env_lines) + "\n")
+    os.chmod(env_path, 0o600)
+    print(f"\n  ✔ Saved to {env_path}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -255,11 +306,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Structured episodic agent — Opus plans, Sonnet executes.",
     )
     parser.add_argument("--project", "-p", default=".", help="Project root directory")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_init = sub.add_parser("init", help="Initialise a new project")
     p_init.add_argument("--goal", required=True)
     p_init.add_argument("--sandbox", action="store_true")
+    p_init.add_argument(
+        "--stack",
+        default="",
+        help="Optional tech stack hint e.g. 'Node/Express', 'Go', 'Python/FastAPI'. "
+        "If omitted, Opus infers from the goal.",
+    )
 
     p_start = sub.add_parser("start", help="Start or resume the agent loop")
     p_start.add_argument("--sandbox", action="store_true")
@@ -294,6 +351,11 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     root = Path(args.project).resolve()
+
+    if not args.command:
+        cmd_wizard(root)
+        return
+
     dispatch = {
         "init": cmd_init,
         "start": cmd_start,
@@ -312,6 +374,321 @@ def main() -> None:
         handler(args, root)
     else:
         parser.print_help()
+
+
+def cmd_wizard(root: Path) -> None:
+    """
+    Interactive wizard — the primary UX. Launched when aimandshoot is run
+    with no arguments. Mirrors the create-next-app flow.
+    """
+    from .orchestrator import Orchestrator, _scan_existing_project
+
+    # ── Header ──────────────────────────────────────────────────────────
+    print("\n  aimandshoot v0.1.0")
+    print("  " + "─" * 42 + "\n")
+
+    # ── Inline configure if no credentials found ────────────────────────
+    _load_credentials()
+    _needs_configure = not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get(
+        "VERTEX_PROJECT_ID"
+    )
+    if _needs_configure:
+        print("  No credentials found.\n")
+        provider = questionary.select(
+            "  Provider?",
+            choices=["anthropic", "vertex", "mock"],
+            default="anthropic",
+        ).ask()
+        if provider is None:
+            return
+
+        config_dir = Path.home() / ".config" / "aimandshoot"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        env_path = config_dir / ".env"
+        env_lines = [f"PROVIDER={provider}"]
+
+        if provider == "anthropic":
+            key = questionary.password("  Anthropic API key (sk-ant-...):").ask()
+            if not key:
+                print("  No key entered. Exiting.")
+                return
+            env_lines.append(f"ANTHROPIC_API_KEY={key}")
+            os.environ["ANTHROPIC_API_KEY"] = key
+
+        elif provider == "vertex":
+            import subprocess
+
+            try:
+                result = subprocess.run(
+                    ["gcloud", "auth", "application-default", "print-access-token"],
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    print("\n  ✖ Google ADC not set up.")
+                    print("  Run this first, then re-run aimandshoot:\n")
+                    print("  gcloud auth application-default login\n")
+                    return
+            except FileNotFoundError:
+                print("\n  ✖ gcloud CLI not found.")
+                print("  Install it from: https://cloud.google.com/sdk\n")
+                return
+
+            project_id = questionary.text("  Google Cloud project ID?").ask()
+            if not project_id:
+                print("  No project ID entered. Exiting.")
+                return
+            region = questionary.text("  Vertex region?", default="us-east5").ask()
+            if region is None:
+                return
+            env_lines += [
+                f"VERTEX_PROJECT_ID={project_id}",
+                f"VERTEX_REGION={region}",
+            ]
+            os.environ["VERTEX_PROJECT_ID"] = project_id
+            os.environ["VERTEX_REGION"] = region
+
+        elif provider == "mock":
+            mock_mode = questionary.select(
+                "  Mock mode?",
+                choices=["realistic", "dumb"],
+                default="realistic",
+            ).ask()
+            if mock_mode is None:
+                return
+            env_lines += [f"MOCK_MODE={mock_mode}", "MOCK_PROJECT_ROOT=."]
+            os.environ["MOCK_MODE"] = mock_mode
+
+        os.environ["PROVIDER"] = provider
+        env_path.write_text("\n".join(env_lines) + "\n")
+        os.chmod(env_path, 0o600)
+        print(f"\n  ✔ Saved to {env_path}\n")
+        print("  " + "─" * 42 + "\n")
+
+    # ── Top-level choice ────────────────────────────────────────────────
+    mode = questionary.select(
+        "",
+        choices=["New project", "Existing project", "Resume session"],
+        use_indicator=True,
+    ).ask()
+
+    if mode is None:
+        return  # Ctrl-C
+
+    print()
+
+    # ════════════════════════════════════════════════════════════════════
+    # RESUME
+    # ════════════════════════════════════════════════════════════════════
+    if mode == "Resume session":
+        store = PlanStore(root)
+        if not store.is_initialised():
+            print("  No session found in this directory.")
+            return
+        session = store.read_session()
+        from .audit import get_session_cost
+
+        sc = get_session_cost(store)
+        goal_line = (
+            (store.read_master_plan().splitlines() or ["unknown goal"])[0]
+            .lstrip("#")
+            .strip()
+        )
+        turn = session.get("turn", 0)
+        status = session.get("status", "unknown")
+        cost = sc.total_cost
+        print(f'  Found session: "{goal_line}"')
+        print(f"  Turn {turn}  |  ${cost:.2f}  |  {status}\n")
+        go = questionary.confirm("  Resume?", default=True).ask()
+        if not go:
+            return
+        print("\n  Resuming...\n")
+        config = load_config(root, {})
+        orch = Orchestrator(config)
+        _run_with_tui(orch)
+        return
+
+    # ════════════════════════════════════════════════════════════════════
+    # SHARED: goal + budget + approval
+    # ════════════════════════════════════════════════════════════════════
+    goal = questionary.text("What is your goal?").ask()
+    if not goal:
+        return
+
+    # ── NEW PROJECT ─────────────────────────────────────────────────────
+    if mode == "New project":
+        stack = questionary.text(
+            "Tech stack? (blank — Opus decides)",
+            default="",
+        ).ask()
+        if stack is None:
+            return
+
+        budget_str = questionary.text("Budget limit USD?", default="10.00").ask()
+        if budget_str is None:
+            return
+        try:
+            budget = float(budget_str)
+        except ValueError:
+            budget = 10.0
+
+        approval = questionary.select(
+            "Approval mode?",
+            choices=["Manual (review every turn)", "Auto (approve if tests pass)"],
+            use_indicator=True,
+        ).ask()
+        if approval is None:
+            return
+        approval_mode = "manual" if approval.startswith("Manual") else "auto"
+
+        # Summary
+        print("\n  " + "─" * 42)
+        print(f"  Goal:      {goal}")
+        print(f"  Stack:     {stack or 'Opus will decide'}")
+        print(f"  Budget:    ${budget:.2f}")
+        print(f"  Approval:  {approval_mode}")
+        print("  " + "─" * 42 + "\n")
+
+        go = questionary.confirm("Confirm and start?", default=True).ask()
+        if not go:
+            return
+
+        print("\n  Calling Opus...\n")
+        config = load_config(
+            root,
+            {
+                "budget_limit": budget,
+                "approval_mode": approval_mode,
+            },
+        )
+        orch = Orchestrator(config)
+        orch.init_project(goal=goal, stack=stack)
+        _run_with_tui(orch)
+        return
+
+    # ── EXISTING PROJECT ────────────────────────────────────────────────
+    if mode == "Existing project":
+        respect_gi = questionary.confirm(
+            "Respect .gitignore during scan?", default=True
+        ).ask()
+        if respect_gi is None:
+            return
+
+        protected_str = questionary.text(
+            "Files or directories Opus should NEVER read or write? "
+            "(comma-separated, blank to skip)",
+            default="",
+        ).ask()
+        if protected_str is None:
+            return
+        protected = (
+            [p.strip() for p in protected_str.split(",") if p.strip()]
+            if protected_str.strip()
+            else []
+        )
+
+        # Scan
+        print("\n  Scanning...")
+        context = _scan_existing_project(root, respect_gi, protected)
+
+        # Count files scanned (rough)
+        file_count = sum(
+            1
+            for line in context.splitlines()
+            if line.strip() and not line.startswith("#") and not line.startswith("##")
+        )
+        stack_detected = ""
+        for dep in (
+            "pyproject.toml",
+            "package.json",
+            "go.mod",
+            "Cargo.toml",
+            "Gemfile",
+        ):
+            if dep in context:
+                stack_map = {
+                    "pyproject.toml": "Python",
+                    "package.json": "Node",
+                    "go.mod": "Go",
+                    "Cargo.toml": "Rust",
+                    "Gemfile": "Ruby",
+                }
+                stack_detected = stack_map.get(dep, "")
+                break
+
+        print(f"  ✔ Scanned ~{file_count} entries")
+        if protected:
+            print(f"  ✔ Protected: {', '.join(protected)}")
+        print(f"  ✔ .env and secret files always excluded\n")
+
+        budget_str = questionary.text("Budget limit USD?", default="10.00").ask()
+        if budget_str is None:
+            return
+        try:
+            budget = float(budget_str)
+        except ValueError:
+            budget = 10.0
+
+        approval = questionary.select(
+            "Approval mode?",
+            choices=["Manual (review every turn)", "Auto (approve if tests pass)"],
+            use_indicator=True,
+        ).ask()
+        if approval is None:
+            return
+        approval_mode = "manual" if approval.startswith("Manual") else "auto"
+
+        # Summary
+        print("\n  " + "─" * 42)
+        print(f"  Goal:      {goal}")
+        print(f"  Stack:     {stack_detected or 'Opus will detect'}")
+        print(
+            f"  Scanned:   ~{file_count} entries (gitignore {'respected' if respect_gi else 'ignored'})"
+        )
+        if protected:
+            print(f"  Protected: {', '.join(protected)}")
+        print(f"  Budget:    ${budget:.2f}")
+        print(f"  Approval:  {approval_mode}")
+        print("  " + "─" * 42 + "\n")
+
+        go = questionary.confirm("Confirm and start?", default=True).ask()
+        if not go:
+            return
+
+        print("\n  Calling Opus...\n")
+        config = load_config(
+            root,
+            {
+                "budget_limit": budget,
+                "approval_mode": approval_mode,
+            },
+        )
+        orch = Orchestrator(config)
+        orch.init_existing_project(
+            goal=goal,
+            context=context,
+            protected=protected,
+            stack=stack_detected,
+        )
+        _run_with_tui(orch)
+
+
+def _run_with_tui(orch: "Orchestrator") -> None:
+    """Launch the TUI with the orchestrator running in a background thread."""
+    from .tui import AimandshootApp
+
+    app = AimandshootApp()
+
+    def run_orch():
+        try:
+            orch.run()
+        except Exception as e:
+            print(f"\nOrchestrator error: {e}", file=sys.stderr)
+        finally:
+            app.quit_app()
+
+    t = threading.Thread(target=run_orch, daemon=True)
+    t.start()
+    app.run()
 
 
 if __name__ == "__main__":

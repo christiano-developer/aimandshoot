@@ -27,14 +27,13 @@ from typing import Optional
 
 from .plan_store import PlanStore
 
-
 # ---------------------------------------------------------------------------
 # Token budget constants (in estimated tokens)
 # ---------------------------------------------------------------------------
 
 # Target range: 3K–6K tokens total per prompt
-BUDGET_TOTAL = 5000          # soft total target
-BUDGET_HARD_MAX = 6500       # hard ceiling — assembler will truncate to fit
+BUDGET_TOTAL = 5000  # soft total target
+BUDGET_HARD_MAX = 6500  # hard ceiling — assembler will truncate to fit
 
 # Per-section soft budgets (sum = ~5000)
 BUDGET_MASTER_PLAN = 800
@@ -48,38 +47,62 @@ MIN_SECTION_TOKENS = 50
 
 
 # ---------------------------------------------------------------------------
-# Default constraints injected into every prompt
+# Stack-aware constraints
 # ---------------------------------------------------------------------------
 
-DEFAULT_CONSTRAINTS = """\
+
+def get_default_constraints(stack: str = "") -> str:
+    """Return coding constraints tailored to the detected stack."""
+    base = """\
 - Use str_replace for all edits to existing files. Never overwrite whole files.
 - Write only to paths explicitly listed in the current task or approved by the orchestrator.
 - Do not modify any file under plans/ or .aimandshoot/ directly.
-- Every function must have a docstring. Every public method must have a type hint.
 - If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
 - Your response must contain exactly three XML sections: <task_result>, <plan_diff>, <outcome_summary>.
-- Do not include prose outside those three XML sections.
-""".strip()
+- Do not include prose outside those three XML sections."""
+
+    s = stack.lower()
+    if "python" in s or not s:
+        base += "\n- Every function must have a docstring. Every public method must have a type hint."
+    elif "typescript" in s or "ts" in s:
+        base += "\n- Every function must have JSDoc comments. Use explicit TypeScript types, avoid `any`."
+    elif "go" in s:
+        base += "\n- Every exported function must have a GoDoc comment. Follow standard Go project layout."
+    elif "rust" in s:
+        base += "\n- Every public function must have a doc comment. Use Result<> for error handling."
+    elif "node" in s or "javascript" in s or "js" in s:
+        base += "\n- Every function must have JSDoc comments."
+    elif "ruby" in s:
+        base += "\n- Every method must have YARD documentation."
+
+    return base
+
+
+# Keep for backwards compatibility
+DEFAULT_CONSTRAINTS = get_default_constraints()
 
 
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class AssembledPrompt:
     """The result of one assembly pass."""
-    text: str                          # the full prompt string to send to the model
-    estimated_tokens: int              # heuristic token count of the full prompt
-    sections: dict[str, int]           # per-section estimated token counts
-    truncated_sections: list[str]      # names of sections that were truncated
-    turn: int                          # turn number this prompt was assembled for
-    role: str                          # 'sonnet' or 'opus'
+
+    text: str  # the full prompt string to send to the model
+    estimated_tokens: int  # heuristic token count of the full prompt
+    sections: dict[str, int]  # per-section estimated token counts
+    truncated_sections: list[str]  # names of sections that were truncated
+    turn: int  # turn number this prompt was assembled for
+    role: str  # 'sonnet' or 'opus'
 
 
 @dataclass
 class AssemblerConfig:
     """Optional overrides for section budgets and constraints."""
+
     budget_total: int = BUDGET_TOTAL
     budget_hard_max: int = BUDGET_HARD_MAX
     budget_master_plan: int = BUDGET_MASTER_PLAN
@@ -87,12 +110,13 @@ class AssemblerConfig:
     budget_last_outcome: int = BUDGET_LAST_OUTCOME
     budget_current_task: int = BUDGET_CURRENT_TASK
     budget_constraints: int = BUDGET_CONSTRAINTS
-    extra_constraints: str = ""        # appended to DEFAULT_CONSTRAINTS
+    extra_constraints: str = ""  # appended to DEFAULT_CONSTRAINTS
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def assemble_prompt(
     store: PlanStore,
@@ -120,6 +144,7 @@ def assemble_prompt(
 
     session = store.read_session()
     turn = session.get("turn", 0)
+    stack = session.get("stack", "")
 
     # Read raw content from plan store
     master_plan_raw = store.read_master_plan()
@@ -127,7 +152,7 @@ def assemble_prompt(
     last_outcome_raw = store.read_last_outcome()
     current_task_raw = store.read_current_task()
 
-    constraints_raw = DEFAULT_CONSTRAINTS
+    constraints_raw = get_default_constraints(stack)
     if config.extra_constraints:
         constraints_raw = constraints_raw + "\n" + config.extra_constraints.strip()
 
@@ -217,13 +242,16 @@ def assemble_opus_replan_prompt(
 
     session = store.read_session()
     turn = session.get("turn", 0)
+    stack = session.get("stack", "")
 
     # For replan, include all subplans in summary form
     all_subplans = []
     for phase in store.list_subplans():
         content = store.read_subplan(phase)
         all_subplans.append(f"## Phase {phase}\n\n{content}")
-    subplans_combined = "\n\n---\n\n".join(all_subplans) if all_subplans else "(no subplans yet)"
+    subplans_combined = (
+        "\n\n---\n\n".join(all_subplans) if all_subplans else "(no subplans yet)"
+    )
 
     master_plan_raw = store.read_master_plan()
     last_outcome_raw = store.read_last_outcome()
@@ -242,7 +270,7 @@ def assemble_opus_replan_prompt(
         "current_subplan": _truncate(subplans_combined, config.budget_subplan * 2)[0],
         "last_outcome": _truncate(last_outcome_raw, config.budget_last_outcome)[0],
         "current_task": trigger_section,
-        "constraints": DEFAULT_CONSTRAINTS,
+        "constraints": get_default_constraints(stack),
     }
 
     prompt_text = _render_prompt(role_header, sections)
@@ -264,6 +292,7 @@ def assemble_opus_replan_prompt(
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
 
 def _estimate_tokens(text: str) -> int:
     """
@@ -320,7 +349,13 @@ def _render_prompt(role_header: str, sections: dict[str, str]) -> str:
     Render the five XML sections into a complete prompt string.
     Section order is fixed per the plan spec.
     """
-    order = ["master_plan", "current_subplan", "last_outcome", "current_task", "constraints"]
+    order = [
+        "master_plan",
+        "current_subplan",
+        "last_outcome",
+        "current_task",
+        "constraints",
+    ]
     parts = [role_header, ""]
     for name in order:
         content = sections.get(name, "")
