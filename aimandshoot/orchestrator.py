@@ -187,20 +187,9 @@ class Orchestrator:
         self.dashboard.print(
             f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}"
         )
-        self.dashboard.print("\n" + response.text[:3000])
-
         self.dashboard.stop()
-        confirmed = input("\nApply this plan? [y/n] ").strip().lower()
-
-        if confirmed != "y":
-            self.dashboard.stop()
-            print("Init cancelled.")
-            return
-
         self._apply_init_plan(response.text)
         self.store.update_session(status="idle", opus_call_count=1)
-        self.dashboard.stop()
-        print("Project initialised. Run 'aimandshoot start' to begin.")
 
     def run(self) -> None:
         """Run the main loop. Resumes from current plan state."""
@@ -950,17 +939,9 @@ def _init_existing_project(
     )
 
     self.dashboard.print(f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}")
-    self.dashboard.print("\n" + response.text[:3000])
     self.dashboard.stop()
-
-    confirmed = input("\nApply this plan? [y/n] ").strip().lower()
-    if confirmed != "y":
-        print("Init cancelled.")
-        return
-
     self._apply_init_plan(response.text)
     self.store.update_session(status="idle", opus_call_count=1)
-    print("Project initialised. Run 'aimandshoot start' to begin.")
 
 
 Orchestrator.init_existing_project = _init_existing_project

@@ -84,6 +84,15 @@ def cmd_init(args, root: Path) -> None:
     config = load_config(root, {"sandbox": getattr(args, "sandbox", False)})
     orch = Orchestrator(config)
     orch.init_project(args.goal, stack=getattr(args, "stack", ""))
+    session = orch.store.read_session()
+    if session.get("opus_call_count", 0) > 0:
+        plan_preview = orch.store.read_master_plan()[:2000]
+        print(f"\n{plan_preview}\n")
+        confirmed = input("Apply this plan? [y/n] ").strip().lower()
+        if confirmed != "y":
+            print("Init cancelled.")
+            return
+        print("Project initialised. Run 'aimandshoot start' to begin.")
 
 
 def cmd_start(args, root: Path) -> None:
