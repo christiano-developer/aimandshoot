@@ -111,6 +111,25 @@ class AimandshootApp(App):
         color: #aaaaaa;
         padding: 0 0;
     }
+
+    #note-row {
+        height: 5;
+        background: #0d1a0d;
+        border-top: solid #2dc653;
+        padding: 0 2;
+        display: block;
+    }
+
+    #note-label {
+        height: 1;
+        color: #2dc653;
+        padding: 0 0;
+    }
+
+    #note-input {
+        height: 3;
+        border: round #2dc653;
+    }
     """
 
     BINDINGS = []
@@ -120,6 +139,7 @@ class AimandshootApp(App):
         self._waiting = False
         self._decision: Optional[str] = None
         self._event = threading.Event()
+        self._plan_store = None  # injected by orchestrator via set_store()
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top-row"):
@@ -135,7 +155,8 @@ class AimandshootApp(App):
             "[bold red][r][/bold red] Reject  "
             "[bold magenta][p][/bold magenta] Pause  "
             "[bold blue][o][/bold blue] Replan  "
-            "[dim][s][/dim] Sandbox",
+            "[dim][s][/dim] Sandbox  "
+            "[bold green][n][/bold green] Note",
             id="menu-bar",
             markup=True,
         )
@@ -147,6 +168,17 @@ class AimandshootApp(App):
             )
             yield Input(
                 placeholder="Why are you rejecting this turn?", id="action-input"
+            )
+        # Human note row (always visible at bottom)
+        with Vertical(id="note-row"):
+            yield Label(
+                "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):",
+                id="note-label",
+                markup=True,
+            )
+            yield Input(
+                placeholder="e.g. Don't use SQLAlchemy, use raw psycopg2",
+                id="note-input",
             )
         # Replan confirm row (hidden by default)
         with Vertical(id="confirm-row"):
@@ -167,6 +199,33 @@ class AimandshootApp(App):
         global _app_instance
         _app_instance = self
         self.screen.set_focus(None)
+
+    # ------------------------------------------------------------------
+    # Store injection
+    # ------------------------------------------------------------------
+
+    def set_store(self, store) -> None:
+        """Inject the PlanStore so the TUI can write human notes directly."""
+        self._plan_store = store
+
+    def _get_store(self):
+        """Return plan store, lazily resolving via orchestrator if not yet injected."""
+        if self._plan_store is not None:
+            return self._plan_store
+        # Fallback: try to get from orchestrator thread via global app ref
+        try:
+            import os
+
+            from .plan_store import PlanStore
+
+            root = os.getcwd()
+            ps = PlanStore(root)
+            if ps.is_initialised():
+                self._plan_store = ps
+                return self._plan_store
+        except Exception:
+            pass
+        return None
 
     # ------------------------------------------------------------------
     # Thread-safe setters (called from orchestrator thread)
@@ -266,6 +325,21 @@ class AimandshootApp(App):
                 event.stop()
             return
 
+        # ── In note-input state — Escape defocuses and clears ──
+        note_input = self.query_one("#note-input", Input)
+        if note_input.has_focus:
+            if event.key == "escape":
+                store = self._get_store()
+                if store:
+                    store.clear_human_note()
+                note_input.clear()
+                self.query_one("#note-label", Label).update(
+                    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):"
+                )
+                self.screen.set_focus(None)
+                event.stop()
+            return
+
         # ── Normal menu state ──
         if event.key in ("a", "p", "s"):
             self._waiting = False
@@ -281,6 +355,10 @@ class AimandshootApp(App):
             self._show_replan_state()
             event.stop()
 
+        elif event.key == "n":
+            self.query_one("#note-input", Input).focus()
+            event.stop()
+
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "action-input":
             note = event.value.strip()
@@ -288,6 +366,21 @@ class AimandshootApp(App):
             self._decision = f"reject:{note}"
             self._show_menu_state()
             self._event.set()
+
+        elif event.input.id == "note-input":
+            note = event.value.strip()
+            store = self._get_store()
+            if store and note:
+                store.write_human_note(note)
+                self.query_one("#note-label", Label).update(
+                    f"  [bold green]✔ Note saved:[/bold green] {note[:60]}"
+                )
+            elif store and not note:
+                store.clear_human_note()
+                self.query_one("#note-label", Label).update(
+                    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):"
+                )
+            self.screen.set_focus(None)
 
     # ------------------------------------------------------------------
     # Lifecycle

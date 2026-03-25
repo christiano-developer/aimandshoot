@@ -37,6 +37,7 @@ CURRENT_TASK_FILE = PLANS_DIR / "current_task.md"
 COMPLETED_FILE = PLANS_DIR / "completed.md"
 SESSION_FILE = META_DIR / "session.json"
 AUDIT_FILE = META_DIR / "audit.jsonl"
+HUMAN_NOTE_FILE = PLANS_DIR / "human_note.md"
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +119,22 @@ class PlanStore:
         self._write_text(CURRENT_TASK_FILE, "")
 
     # ------------------------------------------------------------------
+    # Human note
+    # ------------------------------------------------------------------
+
+    def read_human_note(self) -> str:
+        """Return the current human note, or '' if none set."""
+        return self._read_text(HUMAN_NOTE_FILE).strip()
+
+    def write_human_note(self, note: str) -> None:
+        """Write a human steering note to be injected into the next turn prompt."""
+        self._write_text(HUMAN_NOTE_FILE, note.strip())
+
+    def clear_human_note(self) -> None:
+        """Clear the human note after it has been consumed by the assembler."""
+        self._write_text(HUMAN_NOTE_FILE, "")
+
+    # ------------------------------------------------------------------
     # Subplans
     # ------------------------------------------------------------------
 
@@ -128,6 +145,40 @@ class PlanStore:
     def write_subplan(self, phase: int, content: str) -> None:
         """Write plans/subplans/phaseN.md."""
         self._write_text(SUBPLANS_DIR / f"phase{phase}.md", content)
+
+    def update_subplan_task_status(
+        self, phase: int, task_name: str, status: str, turn: int = 0
+    ) -> None:
+        """
+        Mark a task in a subplan as complete, current, or pending.
+
+        Looks for lines matching '- [ ] ...task_name...' or '- [x] ...'
+        and updates the checkbox. Appends turn number on completion.
+        Safe no-op if task not found.
+
+        status: 'complete' | 'current' | 'pending'
+        """
+        text = self.read_subplan(phase)
+        if not text:
+            return
+
+        lines = text.splitlines()
+        updated = []
+        for line in lines:
+            stripped = line.strip()
+            is_task = stripped.startswith("- [") and "]" in stripped[3:]
+            if is_task and task_name.lower()[:30] in stripped.lower():
+                if status == "complete":
+                    line = line.replace("- [ ]", "- [x]").replace("- [>]", "- [x]")
+                    if turn and f"(turn {turn})" not in line:
+                        line = line.rstrip() + f"  (turn {turn})"
+                elif status == "current":
+                    line = line.replace("- [ ]", "- [>]").replace("- [x]", "- [>]")
+                elif status == "pending":
+                    line = line.replace("- [x]", "- [ ]").replace("- [>]", "- [ ]")
+            updated.append(line)
+
+        self.write_subplan(phase, "\n".join(updated))
 
     def list_subplans(self) -> list[int]:
         """Return a sorted list of phase numbers for which a subplan file exists."""
@@ -211,23 +262,49 @@ class PlanStore:
         return session["turn"]
 
     def add_token_usage(
-        self, model: str, input_tokens: int, output_tokens: int, cost: float
+        self,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cost: float,
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
     ) -> None:
         """
         Add token usage for one model call to the running totals in session.json.
+        Includes optional prompt cache write/read token counts.
         """
         session = self.read_session()
         usage = session.setdefault("token_usage", _blank_token_usage())
         usage["total_input_tokens"] += input_tokens
         usage["total_output_tokens"] += output_tokens
         usage["total_cost"] += cost
+        usage["total_cache_write_tokens"] = (
+            usage.get("total_cache_write_tokens", 0) + cache_write_tokens
+        )
+        usage["total_cache_read_tokens"] = (
+            usage.get("total_cache_read_tokens", 0) + cache_read_tokens
+        )
         by_model = usage.setdefault("by_model", {})
         entry = by_model.setdefault(
-            model, {"input_tokens": 0, "output_tokens": 0, "cost": 0.0}
+            model,
+            {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost": 0.0,
+                "cache_write_tokens": 0,
+                "cache_read_tokens": 0,
+            },
         )
         entry["input_tokens"] += input_tokens
         entry["output_tokens"] += output_tokens
         entry["cost"] += cost
+        entry["cache_write_tokens"] = (
+            entry.get("cache_write_tokens", 0) + cache_write_tokens
+        )
+        entry["cache_read_tokens"] = (
+            entry.get("cache_read_tokens", 0) + cache_read_tokens
+        )
         self.write_session(session)
 
     # ------------------------------------------------------------------

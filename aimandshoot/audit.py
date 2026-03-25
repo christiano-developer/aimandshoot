@@ -26,18 +26,18 @@ from typing import Optional
 
 from .plan_store import PlanStore
 
-
 # ---------------------------------------------------------------------------
 # Default budget limits (USD)
 # ---------------------------------------------------------------------------
 
-DEFAULT_BUDGET_LIMIT   = 10.00   # hard stop
-DEFAULT_ALERT_THRESHOLD = 7.00   # warning printed at this level
+DEFAULT_BUDGET_LIMIT = 10.00  # hard stop
+DEFAULT_ALERT_THRESHOLD = 7.00  # warning printed at this level
 
 
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------
+
 
 class BudgetExceededError(Exception):
     """
@@ -50,31 +50,39 @@ class BudgetExceededError(Exception):
 # Data structures
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class TurnCost:
     """Token usage and cost for a single model call."""
+
     turn: int
     model: str
     input_tokens: int
     output_tokens: int
     cost: float
     timestamp: str
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 @dataclass
 class SessionCost:
     """Accumulated cost for the current session."""
+
     total_input_tokens: int
     total_output_tokens: int
     total_cost: float
     turn_count: int
-    by_model: dict[str, dict]    # model -> {input_tokens, output_tokens, cost}
+    by_model: dict[str, dict]  # model -> {input_tokens, output_tokens, cost}
     turns: list[TurnCost]
+    total_cache_write_tokens: int = 0
+    total_cache_read_tokens: int = 0
 
 
 @dataclass
 class BudgetStatus:
     """Result of a budget check."""
+
     session_cost: float
     budget_limit: float
     alert_threshold: float
@@ -87,6 +95,7 @@ class BudgetStatus:
 # Cost tracker
 # ---------------------------------------------------------------------------
 
+
 def record_turn_cost(
     store: PlanStore,
     turn: int,
@@ -94,6 +103,8 @@ def record_turn_cost(
     input_tokens: int,
     output_tokens: int,
     cost: float,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
 ) -> None:
     """
     Record token usage for one model call.
@@ -101,14 +112,26 @@ def record_turn_cost(
     Writes to session.json (running totals) and audit.jsonl (event log).
     Called by the orchestrator after every successful model call.
     """
-    store.add_token_usage(model, input_tokens, output_tokens, cost)
-    store.append_audit("token_usage", {
-        "turn": turn,
-        "model": model,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cost": cost,
-    })
+    store.add_token_usage(
+        model,
+        input_tokens,
+        output_tokens,
+        cost,
+        cache_write_tokens,
+        cache_read_tokens,
+    )
+    store.append_audit(
+        "token_usage",
+        {
+            "turn": turn,
+            "model": model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost": cost,
+            "cache_write_tokens": cache_write_tokens,
+            "cache_read_tokens": cache_read_tokens,
+        },
+    )
 
 
 def get_session_cost(store: PlanStore) -> SessionCost:
@@ -130,9 +153,14 @@ def get_session_cost(store: PlanStore) -> SessionCost:
             output_tokens=e.get("output_tokens", 0),
             cost=e.get("cost", 0.0),
             timestamp=e.get("ts", ""),
+            cache_write_tokens=e.get("cache_write_tokens", 0),
+            cache_read_tokens=e.get("cache_read_tokens", 0),
         )
         for e in turn_events
     ]
+
+    total_cw = sum(t.cache_write_tokens for t in turns)
+    total_cr = sum(t.cache_read_tokens for t in turns)
 
     return SessionCost(
         total_input_tokens=usage.get("total_input_tokens", 0),
@@ -141,12 +169,15 @@ def get_session_cost(store: PlanStore) -> SessionCost:
         turn_count=session.get("turn", 0),
         by_model=usage.get("by_model", {}),
         turns=turns,
+        total_cache_write_tokens=total_cw,
+        total_cache_read_tokens=total_cr,
     )
 
 
 # ---------------------------------------------------------------------------
 # Budget enforcement
 # ---------------------------------------------------------------------------
+
 
 def check_budget(
     store: PlanStore,
@@ -198,6 +229,7 @@ def enforce_budget(
 # ---------------------------------------------------------------------------
 # Audit log queries
 # ---------------------------------------------------------------------------
+
 
 def query_audit(
     store: PlanStore,
@@ -262,10 +294,12 @@ def format_cost_report(sc: SessionCost) -> str:
     """
     lines = [
         "── Cost Report ─────────────────────────────",
-        f"  Turns completed : {sc.turn_count}",
-        f"  Total input     : {sc.total_input_tokens:,} tokens",
-        f"  Total output    : {sc.total_output_tokens:,} tokens",
-        f"  Total cost      : ${sc.total_cost:.4f}",
+        f"  Turns completed   : {sc.turn_count}",
+        f"  Total input       : {sc.total_input_tokens:,} tokens",
+        f"  Total output      : {sc.total_output_tokens:,} tokens",
+        f"  Cache writes      : {sc.total_cache_write_tokens:,} tokens",
+        f"  Cache reads       : {sc.total_cache_read_tokens:,} tokens",
+        f"  Total cost        : ${sc.total_cost:.4f}",
         "",
         "  By model:",
     ]
@@ -284,10 +318,15 @@ def format_cost_report(sc: SessionCost) -> str:
     if sc.turns:
         lines += ["", "  Per turn:"]
         for tc in sc.turns:
+            cache_str = ""
+            if tc.cache_write_tokens or tc.cache_read_tokens:
+                cache_str = (
+                    f"  cw={tc.cache_write_tokens:>5,}  cr={tc.cache_read_tokens:>5,}"
+                )
             lines.append(
                 f"    Turn {tc.turn:<4}  {tc.model:<30}  "
-                f"in={tc.input_tokens:>6,}  out={tc.output_tokens:>6,}  "
-                f"${tc.cost:.4f}"
+                f"in={tc.input_tokens:>6,}  out={tc.output_tokens:>6,}"
+                f"{cache_str}  ${tc.cost:.4f}"
             )
 
     lines.append("─────────────────────────────────────────────")

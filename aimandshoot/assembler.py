@@ -5,13 +5,21 @@ Every prompt sent to Opus or Sonnet is assembled fresh from the plan store
 files. No conversation history is accumulated. The assembler enforces the
 3K–6K token target by truncating sections that exceed their budgets.
 
-Output format (five XML sections):
+Output format (seven XML sections):
 
+    <project_context> ... stack, goal summary, phase info        </project_context>
     <master_plan>   ... overall goal, phases, constraints        </master_plan>
-    <current_subplan> ... active phase task list, criteria       </current_subplan>
+    <current_subplan> ... active phase task list with statuses   </current_subplan>
     <last_outcome>  ... previous turn summary, empty on turn 1   </last_outcome>
     <current_task>  ... precise task definition from Opus        </current_task>
+    <lookahead>     ... next 2-3 pending tasks for orientation   </lookahead>
     <constraints>   ... stack rules, hard limits, coding standards </constraints>
+    <human_note>    ... optional human steering note             </human_note>
+
+Prompt caching split:
+    Cached block 1 (stable):      role_header + project_context + master_plan + constraints
+    Cached block 2 (per-phase):   current_subplan
+    Dynamic (per-turn):           last_outcome + current_task + lookahead + human_note
 
 Token counting uses a simple word-based heuristic (1 token ≈ 4 chars).
 This avoids a tiktoken dependency while staying accurate enough for budget
@@ -41,6 +49,9 @@ BUDGET_SUBPLAN = 1200
 BUDGET_LAST_OUTCOME = 600
 BUDGET_CURRENT_TASK = 1800
 BUDGET_CONSTRAINTS = 400
+BUDGET_HUMAN_NOTE = 300
+BUDGET_PROJECT_CONTEXT = 200
+BUDGET_LOOKAHEAD = 150
 
 # Minimum section sizes — sections below this are kept whole, never truncated
 MIN_SECTION_TOKENS = 50
@@ -97,6 +108,12 @@ class AssembledPrompt:
     truncated_sections: list[str]  # names of sections that were truncated
     turn: int  # turn number this prompt was assembled for
     role: str  # 'sonnet' or 'opus'
+    # Prompt caching split — passed directly to router.call_model
+    # cached_blocks[0] = stable (project_context + master_plan + constraints)
+    # cached_blocks[1] = per-phase (current_subplan)
+    # dynamic_text     = per-turn (last_outcome + current_task + lookahead + human_note)
+    cached_blocks: list = None  # list of stable text strings
+    dynamic_text: str = ""  # the uncached portion
 
 
 @dataclass
@@ -110,6 +127,9 @@ class AssemblerConfig:
     budget_last_outcome: int = BUDGET_LAST_OUTCOME
     budget_current_task: int = BUDGET_CURRENT_TASK
     budget_constraints: int = BUDGET_CONSTRAINTS
+    budget_human_note: int = BUDGET_HUMAN_NOTE
+    budget_project_context: int = BUDGET_PROJECT_CONTEXT
+    budget_lookahead: int = BUDGET_LOOKAHEAD
     extra_constraints: str = ""  # appended to DEFAULT_CONSTRAINTS
 
 
@@ -145,19 +165,39 @@ def assemble_prompt(
     session = store.read_session()
     turn = session.get("turn", 0)
     stack = session.get("stack", "")
+    active_phase = session.get("active_phase", 1)
+    goal_line = _extract_goal(store.read_master_plan())
 
     # Read raw content from plan store
     master_plan_raw = store.read_master_plan()
     subplan_raw = store.read_active_subplan(session)
     last_outcome_raw = store.read_last_outcome()
     current_task_raw = store.read_current_task()
+    human_note_raw = store.read_human_note()
 
     constraints_raw = get_default_constraints(stack)
     if config.extra_constraints:
         constraints_raw = constraints_raw + "\n" + config.extra_constraints.strip()
 
+    # Build project_context (stable — never changes within a session)
+    total_phases = len(store.list_subplans()) or 1
+    project_context_raw = (
+        f"Stack: {stack or 'unknown'}\n"
+        f"Goal: {goal_line}\n"
+        f"Phase: {active_phase} of {total_phases}"
+    )
+
+    # Build lookahead (next 2-3 pending tasks from active subplan)
+    lookahead_raw = _extract_lookahead(subplan_raw, current_task_raw)
+
     # Apply per-section token budgets
     truncated = []
+
+    project_context, pc_cut = _truncate(
+        project_context_raw, config.budget_project_context
+    )
+    if pc_cut:
+        truncated.append("project_context")
 
     master_plan, mp_cut = _truncate(master_plan_raw, config.budget_master_plan)
     if mp_cut:
@@ -175,22 +215,52 @@ def assemble_prompt(
     if ct_cut:
         truncated.append("current_task")
 
+    lookahead, la_cut = _truncate(lookahead_raw, config.budget_lookahead)
+    if la_cut:
+        truncated.append("lookahead")
+
     constraints, con_cut = _truncate(constraints_raw, config.budget_constraints)
     if con_cut:
         truncated.append("constraints")
 
-    # Build the prompt
+    human_note, hn_cut = _truncate(human_note_raw, config.budget_human_note)
+    if hn_cut:
+        truncated.append("human_note")
+
+    # ── Build cache split ──────────────────────────────────────────────
     role_header = _role_header(role, turn)
-    sections = {
-        "master_plan": master_plan,
-        "current_subplan": subplan,
+
+    # Block 1 — stable across turns (cached)
+    stable_text = _render_sections(
+        role_header,
+        {
+            "project_context": project_context,
+            "master_plan": master_plan,
+            "constraints": constraints,
+        },
+        order=["project_context", "master_plan", "constraints"],
+    )
+
+    # Block 2 — stable within a phase (cached)
+    subplan_text = _wrap("current_subplan", subplan)
+
+    # Dynamic — changes every turn (not cached)
+    dynamic_sections = {
         "last_outcome": last_outcome,
         "current_task": current_task,
-        "constraints": constraints,
+        "lookahead": lookahead,
+        "human_note": human_note,
     }
-    prompt_text = _render_prompt(role_header, sections)
+    dynamic_text = _render_sections(
+        "",
+        dynamic_sections,
+        order=["last_outcome", "current_task", "lookahead", "human_note"],
+    )
 
-    # Check hard maximum — if still over, trim current_task last (it's most important)
+    # Full prompt text (for backwards compat and token counting)
+    prompt_text = stable_text + "\n\n" + subplan_text + "\n\n" + dynamic_text
+
+    # Check hard maximum — trim current_task if over
     total_est = _estimate_tokens(prompt_text)
     if total_est > config.budget_hard_max:
         overflow = total_est - config.budget_hard_max
@@ -198,13 +268,26 @@ def assemble_prompt(
         current_task, _ = _truncate(current_task_raw, new_ct_budget)
         if "current_task" not in truncated:
             truncated.append("current_task")
-        sections["current_task"] = current_task
-        prompt_text = _render_prompt(role_header, sections)
+        dynamic_sections["current_task"] = current_task
+        dynamic_text = _render_sections(
+            "",
+            dynamic_sections,
+            order=["last_outcome", "current_task", "lookahead", "human_note"],
+        )
+        prompt_text = stable_text + "\n\n" + subplan_text + "\n\n" + dynamic_text
 
-    # Final token estimates per section
+    all_sections = {
+        "project_context": project_context,
+        "master_plan": master_plan,
+        "current_subplan": subplan,
+        "last_outcome": last_outcome,
+        "current_task": current_task,
+        "lookahead": lookahead,
+        "constraints": constraints,
+        "human_note": human_note,
+    }
     section_tokens = {
-        name: _estimate_tokens(_wrap(name, content))
-        for name, content in sections.items()
+        name: _estimate_tokens(_wrap(name, c)) for name, c in all_sections.items()
     }
 
     return AssembledPrompt(
@@ -214,6 +297,8 @@ def assemble_prompt(
         truncated_sections=truncated,
         turn=turn,
         role=role,
+        cached_blocks=[stable_text, subplan_text],
+        dynamic_text=dynamic_text,
     )
 
 
@@ -346,8 +431,8 @@ def _role_header(role: str, turn: int) -> str:
 
 def _render_prompt(role_header: str, sections: dict[str, str]) -> str:
     """
-    Render the five XML sections into a complete prompt string.
-    Section order is fixed per the plan spec.
+    Render XML sections into a complete prompt string.
+    Kept for backwards compatibility (used by replan prompt).
     """
     order = [
         "master_plan",
@@ -355,10 +440,61 @@ def _render_prompt(role_header: str, sections: dict[str, str]) -> str:
         "last_outcome",
         "current_task",
         "constraints",
+        "human_note",
     ]
-    parts = [role_header, ""]
+    parts = [role_header, ""] if role_header else []
     for name in order:
-        content = sections.get(name, "")
-        parts.append(_wrap(name, content))
+        section_content = sections.get(name, "")
+        parts.append(_wrap(name, section_content))
         parts.append("")
     return "\n".join(parts).rstrip()
+
+
+def _render_sections(header: str, sections: dict[str, str], order: list[str]) -> str:
+    """Render a subset of sections in the given order, with optional header."""
+    parts = [header, ""] if header else []
+    for name in order:
+        section_content = sections.get(name, "")
+        if section_content:
+            parts.append(_wrap(name, section_content))
+            parts.append("")
+    return "\n".join(parts).rstrip()
+
+
+def _extract_goal(master_plan: str) -> str:
+    """Extract first non-empty, non-heading line from master plan as goal summary."""
+    for line in master_plan.splitlines():
+        stripped = line.strip().lstrip("#").strip()
+        if stripped:
+            return stripped[:120]
+    return "unknown goal"
+
+
+def _extract_lookahead(subplan: str, current_task: str) -> str:
+    """
+    Extract the next 2-3 pending tasks from the active subplan.
+    Skips completed ([x]) and current ([>]) tasks.
+    Returns empty string if no pending tasks found.
+    """
+    if not subplan:
+        return ""
+    pending = []
+    current_name = (
+        current_task.strip().splitlines()[0].lstrip("#").strip().lower()[:40]
+        if current_task
+        else ""
+    )
+    for line in subplan.splitlines():
+        stripped = line.strip()
+        # Pending task: - [ ] ...
+        if stripped.startswith("- [ ]"):
+            task_text = stripped[5:].strip()
+            # Skip the current task itself
+            if current_name and current_name in task_text.lower():
+                continue
+            pending.append(f"- {task_text}")
+            if len(pending) >= 3:
+                break
+    if not pending:
+        return ""
+    return "Next up:\n" + "\n".join(pending)

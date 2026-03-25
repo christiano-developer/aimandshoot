@@ -182,6 +182,8 @@ class Orchestrator:
             response.input_tokens,
             response.output_tokens,
             response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
         )
 
         self.dashboard.print(
@@ -216,6 +218,13 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def _main_loop(self) -> None:
+        # Inject store into TUI so human notes can be written directly
+        from .tui import get_app
+
+        app = get_app()
+        if app is not None:
+            app.set_store(self.store)
+
         while True:
             # Budget check
             status = enforce_budget(
@@ -296,10 +305,11 @@ class Orchestrator:
         try:
             router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
             response = call_model(
-                assembled.text,
+                assembled.dynamic_text or assembled.text,
                 SONNET,
                 config=router_cfg,
                 api_key=self.config.api_key,
+                cached_blocks=assembled.cached_blocks,
             )
         except RouterError as e:
             record_failure(self.store, task_name, f"Router error: {e}")
@@ -313,6 +323,8 @@ class Orchestrator:
             response.input_tokens,
             response.output_tokens,
             response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
         )
         sc = self.store.read_session()["token_usage"]["total_cost"]
         self.dashboard.update_cost(session_cost=sc, turn_cost=response.cost)
@@ -446,6 +458,8 @@ class Orchestrator:
             response.input_tokens,
             response.output_tokens,
             response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
         )
 
         # Show replan summary in TUI status panel
@@ -591,6 +605,7 @@ class Orchestrator:
         )
         self.store.append_completed(outcome_text)
         self.store.write_outcome(turn, outcome_text)
+        self.store.clear_human_note()
         reset_retry(self.store, task_name)
 
         self.store.append_audit(

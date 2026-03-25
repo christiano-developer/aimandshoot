@@ -17,6 +17,13 @@ Models (same IDs on both providers):
 Pricing per million tokens (Anthropic direct / Vertex global — same price):
     Sonnet: $3.00 input  / $15.00 output
     Opus:   $15.00 input / $75.00 output
+
+Prompt caching (Anthropic only):
+    Cache write: 25% more than normal input (one-time cost to store)
+    Cache read:  90% less than normal input (paid on each cache hit)
+    Minimum cacheable block: 1024 tokens
+    Cache TTL: 5 minutes, reset on each hit
+    Max cache breakpoints: 4 per request
 """
 
 from __future__ import annotations
@@ -42,9 +49,12 @@ VALID_MODELS = {SONNET, OPUS}
 # ---------------------------------------------------------------------------
 
 _PRICING: dict[str, dict[str, float]] = {
-    SONNET: {"input": 3.00, "output": 15.00},
-    OPUS: {"input": 15.00, "output": 75.00},
+    SONNET: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
+    OPUS: {"input": 15.00, "output": 75.00, "cache_write": 18.75, "cache_read": 1.50},
 }
+
+# Minimum tokens for a block to be eligible for caching
+CACHE_MIN_TOKENS = 1024
 
 # ---------------------------------------------------------------------------
 # Retry configuration
@@ -73,6 +83,8 @@ class RouterResponse:
     retries: int
     stop_reason: str
     provider: str  # "anthropic" | "vertex"
+    cache_write_tokens: int = 0  # tokens written to cache this request
+    cache_read_tokens: int = 0  # tokens read from cache this request
 
 
 @dataclass
@@ -85,6 +97,13 @@ class RouterConfig:
     base_backoff: float = BASE_BACKOFF
     timeout: float = 120.0
     system_prompt: Optional[str] = None
+    # Prompt caching (Anthropic only).
+    # List of text strings to mark as cached breakpoints, in order.
+    # Each string is sent as a separate content block with cache_control.
+    # The final string (dynamic part) is sent without cache_control.
+    # Example: cached_blocks=["stable prefix", "semi-stable middle"]
+    #          dynamic_text is sent as the last uncached block.
+    cached_blocks: Optional[list] = None
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +137,8 @@ def call_model(
     provider: Optional[str] = None,
     vertex_project_id: Optional[str] = None,
     vertex_region: Optional[str] = None,
+    # Prompt caching — Anthropic only
+    cached_blocks: Optional[list] = None,
 ) -> RouterResponse:
     """
     Send a prompt to the specified model and return the response.
@@ -130,16 +151,19 @@ def call_model(
       5. Raises RouterError
 
     Args:
-        prompt_text:       The assembled prompt string.
-        model:             One of SONNET or OPUS.
-        config:            Optional router configuration overrides.
-        api_key:           Anthropic API key (provider=anthropic only).
-        provider:          "anthropic" or "vertex".
-        vertex_project_id: GCP project ID (provider=vertex only).
-        vertex_region:     GCP region, default "global" (provider=vertex only).
+        prompt_text:   The dynamic (uncached) portion of the prompt.
+        model:         One of SONNET or OPUS.
+        config:        Optional router configuration overrides.
+        api_key:       Anthropic API key (provider=anthropic only).
+        provider:      "anthropic", "vertex", or "mock".
+        cached_blocks: List of stable text strings to send as cached content
+                       blocks before prompt_text. Each block gets a
+                       cache_control breakpoint. Anthropic only — ignored
+                       for other providers. Blocks under CACHE_MIN_TOKENS
+                       are sent without cache_control silently.
 
     Returns:
-        RouterResponse with response text and billing metadata.
+        RouterResponse with response text, billing metadata, and cache stats.
 
     Raises:
         RouterError: If all retries exhausted or config is invalid.
@@ -154,7 +178,14 @@ def call_model(
     resolved_provider = _resolve_provider(provider)
     client = _build_client(resolved_provider, api_key, vertex_project_id, vertex_region)
 
-    messages = [{"role": "user", "content": prompt_text}]
+    # Build message content — with or without cache blocks
+    effective_cached = (
+        cached_blocks if (resolved_provider == "anthropic" and cached_blocks) else None
+    )
+    messages = [
+        {"role": "user", "content": _build_content(prompt_text, effective_cached)}
+    ]
+
     last_error: Optional[Exception] = None
     retries = 0
 
@@ -167,12 +198,21 @@ def call_model(
             }
             if config.system_prompt:
                 kwargs["system"] = config.system_prompt
+            # Enable cache headers for Anthropic provider
+            if resolved_provider == "anthropic" and effective_cached:
+                kwargs["extra_headers"] = {
+                    "anthropic-beta": "prompt-caching-2024-07-31"
+                }
 
             response = client.messages.create(**kwargs)
             text = _extract_text(response)
             input_tokens = response.usage.input_tokens
             output_tokens = response.usage.output_tokens
-            cost = _calculate_cost(model, input_tokens, output_tokens)
+            cache_write = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
+            cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+            cost = _calculate_cost(
+                model, input_tokens, output_tokens, cache_write, cache_read
+            )
 
             return RouterResponse(
                 text=text,
@@ -183,6 +223,8 @@ def call_model(
                 retries=retries,
                 stop_reason=response.stop_reason or "unknown",
                 provider=resolved_provider,
+                cache_write_tokens=cache_write,
+                cache_read_tokens=cache_read,
             )
 
         except anthropic.RateLimitError as e:
@@ -222,8 +264,16 @@ def call_model(
     ) from last_error
 
 
-def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
-    return _calculate_cost(model, input_tokens, output_tokens)
+def calculate_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
+    return _calculate_cost(
+        model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
+    )
 
 
 def estimate_prompt_cost(
@@ -322,6 +372,37 @@ def _build_client(
 # ---------------------------------------------------------------------------
 
 
+def _build_content(dynamic_text: str, cached_blocks: Optional[list]) -> list | str:
+    """
+    Build the message content for a request.
+
+    If cached_blocks is None or empty, returns a plain string (no caching).
+    Otherwise returns a list of content blocks — each cached block gets a
+    cache_control breakpoint, the dynamic text is appended without one.
+    Blocks under CACHE_MIN_TOKENS are included but without cache_control
+    (the API would ignore it anyway).
+    """
+    if not cached_blocks:
+        return dynamic_text
+
+    content = []
+    for block_text in cached_blocks:
+        if not block_text or not block_text.strip():
+            continue
+        estimated = len(block_text) // 4  # 1 token ≈ 4 chars
+        block: dict = {"type": "text", "text": block_text}
+        if estimated >= CACHE_MIN_TOKENS:
+            block["cache_control"] = {"type": "ephemeral"}
+        content.append(block)
+
+    # Dynamic text — no cache_control
+    if dynamic_text and dynamic_text.strip():
+        content.append({"type": "text", "text": dynamic_text})
+
+    # Fall back to plain string if nothing was built
+    return content if content else dynamic_text
+
+
 def _extract_text(response) -> str:
     parts = []
     for block in response.content:
@@ -330,13 +411,22 @@ def _extract_text(response) -> str:
     return "\n".join(parts)
 
 
-def _calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+def _calculate_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
     pricing = _PRICING.get(model)
     if not pricing:
         return 0.0
+    # Normal input tokens exclude cache tokens (API reports them separately)
     input_cost = (input_tokens / 1_000_000) * pricing["input"]
     output_cost = (output_tokens / 1_000_000) * pricing["output"]
-    return round(input_cost + output_cost, 8)
+    cache_write_cost = (cache_write_tokens / 1_000_000) * pricing.get("cache_write", 0)
+    cache_read_cost = (cache_read_tokens / 1_000_000) * pricing.get("cache_read", 0)
+    return round(input_cost + output_cost + cache_write_cost + cache_read_cost, 8)
 
 
 def _backoff(attempt: int, base: float, reason: str = "") -> None:
