@@ -198,6 +198,35 @@ def size_check(config: ToolConfig, content: str) -> Optional[str]:
     return None
 
 
+def root_check(config: ToolConfig, path: Path) -> Optional[str]:
+    """
+    Check that path is inside the project root and is not a secret file.
+
+    Used by read-only tools (read_file) that don't need the full
+    whitelist/blacklist write enforcement but must still prevent:
+      1. Directory traversal (../../etc/passwd)
+      2. Reading secret files (.env, .pem, .key, etc.)
+
+    Returns None if the path is safe to read.
+    Returns an error string if the read should be blocked.
+    """
+    # Containment check — path must be inside the project root
+    try:
+        path.relative_to(config.root.resolve())
+    except ValueError:
+        return (
+            f"Path '{path}' is outside the project root — read blocked."
+        )
+
+    # Secret file guard — match on filename only
+    if _matches_never_write(path.name):
+        return (
+            f"'{path.name}' matches a secret file pattern — read blocked."
+        )
+
+    return None
+
+
 def take_snapshot(config: ToolConfig, path: Path) -> None:
     """
     Call the injected snapshot function if one is configured.

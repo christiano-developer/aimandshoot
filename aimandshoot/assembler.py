@@ -207,7 +207,9 @@ def assemble_prompt(
     if sp_cut:
         truncated.append("current_subplan")
 
-    last_outcome, lo_cut = _truncate(last_outcome_raw, config.budget_last_outcome)
+    last_outcome, lo_cut = _truncate(
+        last_outcome_raw, config.budget_last_outcome, tail=True
+    )
     if lo_cut:
         truncated.append("last_outcome")
 
@@ -388,23 +390,33 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def _truncate(text: str, token_budget: int) -> tuple[str, bool]:
+def _truncate(text: str, token_budget: int, tail: bool = False) -> tuple[str, bool]:
     """
     Truncate text to fit within token_budget (estimated tokens).
     Returns (truncated_text, was_truncated).
     Truncation appends a note so the model knows content was cut.
+    If tail=True, keeps the end of the text instead of the beginning.
     """
     if not text:
         return text, False
     char_budget = token_budget * 4
     if len(text) <= char_budget:
         return text, False
-    cut_text = text[:char_budget]
-    # Try to cut at a newline boundary to avoid mid-sentence truncation
-    last_newline = cut_text.rfind("\n", 0, char_budget)
-    if last_newline > char_budget // 2:
-        cut_text = cut_text[:last_newline]
-    return cut_text + "\n\n[... truncated to fit token budget ...]", True
+
+    if tail:
+        cut_text = text[-char_budget:]
+        # Try to cut at a newline boundary to avoid mid-sentence truncation
+        first_newline = cut_text.find("\n")
+        if first_newline != -1 and first_newline < char_budget // 2:
+            cut_text = cut_text[first_newline:]
+        return "[... truncated to fit token budget ...]\n\n" + cut_text, True
+    else:
+        cut_text = text[:char_budget]
+        # Try to cut at a newline boundary to avoid mid-sentence truncation
+        last_newline = cut_text.rfind("\n", 0, char_budget)
+        if last_newline > char_budget // 2:
+            cut_text = cut_text[:last_newline]
+        return cut_text + "\n\n[... truncated to fit token budget ...]", True
 
 
 def _wrap(tag: str, content: str) -> str:
@@ -418,12 +430,12 @@ def _role_header(role: str, turn: int) -> str:
     """Return the role-specific header line injected at the top of every prompt."""
     if role == "opus":
         return (
-            f"You are the Architect. Turn {turn}. "
+            "You are the Architect. "
             "Decompose goals into precise plans. "
             "Produce only the three required XML sections in your response."
         )
     return (
-        f"You are the Builder. Turn {turn}. "
+        "You are the Builder. "
         "Execute the current task precisely and completely. "
         "Produce only the three required XML sections in your response."
     )

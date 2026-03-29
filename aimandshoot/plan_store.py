@@ -16,8 +16,12 @@ Files managed:
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import re
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -57,6 +61,9 @@ class PlanStore:
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root).resolve()
+        # Re-entrant lock guards all session.json read-modify-write operations
+        # across threads (orchestrator thread + TUI thread).
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -164,10 +171,16 @@ class PlanStore:
 
         lines = text.splitlines()
         updated = []
+        # Escape task_name for regex but allow for flexible matching of description
+        # We look for a line starting with - [ ] or - [x] or - [>] followed by the task name
+        # The task name in the subplan might be longer than the short task_name passed in.
+        task_pattern = re.compile(
+            rf"^\s*-\s+\[[ x>]\]\s+.*{re.escape(task_name.lower()[:20])}.*$",
+            re.IGNORECASE,
+        )
+
         for line in lines:
-            stripped = line.strip()
-            is_task = stripped.startswith("- [") and "]" in stripped[3:]
-            if is_task and task_name.lower()[:30] in stripped.lower():
+            if task_pattern.match(line):
                 if status == "complete":
                     line = line.replace("- [ ]", "- [x]").replace("- [>]", "- [x]")
                     if turn and f"(turn {turn})" not in line:
@@ -208,13 +221,19 @@ class PlanStore:
     def append_completed(self, entry: str) -> None:
         """
         Append one turn's completion entry to completed.md.
-        A separator line is added before each entry.
+
+        Uses an exclusive file lock so concurrent appends do not interleave.
         """
         path = self.root / COMPLETED_FILE
         with path.open("a", encoding="utf-8") as f:
-            f.write("\n---\n\n")
-            f.write(entry.rstrip())
-            f.write("\n")
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.write("\n---\n\n")
+                f.write(entry.rstrip())
+                f.write("\n")
+                f.flush()
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     def read_completed(self) -> str:
         """Return the full text of completed.md."""
@@ -238,28 +257,35 @@ class PlanStore:
 
     def read_session(self) -> dict:
         """Return the parsed session.json dict."""
-        return self._read_json(SESSION_FILE) or _blank_session()
+        with self._lock:
+            return self._read_json(SESSION_FILE) or _blank_session()
 
     def write_session(self, session: dict) -> None:
-        """Overwrite session.json with the given dict."""
-        self._write_json(SESSION_FILE, session)
+        """Overwrite session.json with the given dict (atomic write)."""
+        with self._lock:
+            self._write_json(SESSION_FILE, session)
 
     def update_session(self, **kwargs) -> dict:
         """
         Read session.json, apply keyword updates, write back, and return
-        the updated session dict. Convenient for single-field updates.
+        the updated session dict. Convenience method for single-field updates.
+
+        The entire read-modify-write is held under the instance lock so
+        concurrent callers (orchestrator thread + TUI thread) cannot interleave.
         """
-        session = self.read_session()
-        session.update(kwargs)
-        self.write_session(session)
-        return session
+        with self._lock:
+            session = self._read_json(SESSION_FILE) or _blank_session()
+            session.update(kwargs)
+            self._write_json(SESSION_FILE, session)
+            return session
 
     def increment_turn(self) -> int:
         """Increment the turn counter in session.json and return the new value."""
-        session = self.read_session()
-        session["turn"] = session.get("turn", 0) + 1
-        self.write_session(session)
-        return session["turn"]
+        with self._lock:
+            session = self._read_json(SESSION_FILE) or _blank_session()
+            session["turn"] = session.get("turn", 0) + 1
+            self._write_json(SESSION_FILE, session)
+            return session["turn"]
 
     def add_token_usage(
         self,
@@ -272,40 +298,43 @@ class PlanStore:
     ) -> None:
         """
         Add token usage for one model call to the running totals in session.json.
-        Includes optional prompt cache write/read token counts.
+
+        The entire read-modify-write is held under the instance lock to
+        prevent lost updates when the TUI thread writes concurrently.
         """
-        session = self.read_session()
-        usage = session.setdefault("token_usage", _blank_token_usage())
-        usage["total_input_tokens"] += input_tokens
-        usage["total_output_tokens"] += output_tokens
-        usage["total_cost"] += cost
-        usage["total_cache_write_tokens"] = (
-            usage.get("total_cache_write_tokens", 0) + cache_write_tokens
-        )
-        usage["total_cache_read_tokens"] = (
-            usage.get("total_cache_read_tokens", 0) + cache_read_tokens
-        )
-        by_model = usage.setdefault("by_model", {})
-        entry = by_model.setdefault(
-            model,
-            {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cost": 0.0,
-                "cache_write_tokens": 0,
-                "cache_read_tokens": 0,
-            },
-        )
-        entry["input_tokens"] += input_tokens
-        entry["output_tokens"] += output_tokens
-        entry["cost"] += cost
-        entry["cache_write_tokens"] = (
-            entry.get("cache_write_tokens", 0) + cache_write_tokens
-        )
-        entry["cache_read_tokens"] = (
-            entry.get("cache_read_tokens", 0) + cache_read_tokens
-        )
-        self.write_session(session)
+        with self._lock:
+            session = self._read_json(SESSION_FILE) or _blank_session()
+            usage = session.setdefault("token_usage", _blank_token_usage())
+            usage["total_input_tokens"] += input_tokens
+            usage["total_output_tokens"] += output_tokens
+            usage["total_cost"] += cost
+            usage["total_cache_write_tokens"] = (
+                usage.get("total_cache_write_tokens", 0) + cache_write_tokens
+            )
+            usage["total_cache_read_tokens"] = (
+                usage.get("total_cache_read_tokens", 0) + cache_read_tokens
+            )
+            by_model = usage.setdefault("by_model", {})
+            entry = by_model.setdefault(
+                model,
+                {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost": 0.0,
+                    "cache_write_tokens": 0,
+                    "cache_read_tokens": 0,
+                },
+            )
+            entry["input_tokens"] += input_tokens
+            entry["output_tokens"] += output_tokens
+            entry["cost"] += cost
+            entry["cache_write_tokens"] = (
+                entry.get("cache_write_tokens", 0) + cache_write_tokens
+            )
+            entry["cache_read_tokens"] = (
+                entry.get("cache_read_tokens", 0) + cache_read_tokens
+            )
+            self._write_json(SESSION_FILE, session)
 
     # ------------------------------------------------------------------
     # Audit log (append-only)
@@ -314,7 +343,9 @@ class PlanStore:
     def append_audit(self, event_type: str, payload: dict) -> None:
         """
         Append one JSON event to audit.jsonl.
-        Every event gets a UTC timestamp and event_type automatically.
+
+        Uses an exclusive file lock (fcntl.LOCK_EX) so concurrent appends
+        from the TUI thread or multiple processes do not interleave lines.
         """
         event = {
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -323,8 +354,13 @@ class PlanStore:
         }
         path = self.root / AUDIT_FILE
         with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False))
-            f.write("\n")
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                f.write(json.dumps(event, ensure_ascii=False))
+                f.write("\n")
+                f.flush()
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     def read_audit(
         self,
@@ -453,11 +489,26 @@ class PlanStore:
             return None
 
     def _write_json(self, rel: Path, data: dict) -> None:
+        """Atomic JSON write: serialise to a .tmp sibling, then os.replace.
+
+        os.replace() is atomic on POSIX filesystems — readers always see
+        either the old or the new file, never a partial write.
+        """
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        try:
+            tmp.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            os.replace(tmp, path)  # atomic on POSIX
+        except Exception:
+            # Clean up orphaned tmp file on failure; re-raise
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _touch_if_missing(self, rel: Path) -> None:
         path = self.root / rel

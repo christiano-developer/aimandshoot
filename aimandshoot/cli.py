@@ -29,9 +29,13 @@ from .audit import (
     query_audit,
 )
 from .dashboard import parse_plan_for_dashboard
+from .log import get_logger, setup_logging
 from .orchestrator import Orchestrator, OrchestratorConfig
 from .plan_store import PlanStore
 from .snapshots import RollbackError, rollback_last, rollback_to
+from . import __version__
+
+log = get_logger(__name__)
 
 
 def _load_credentials():
@@ -41,7 +45,9 @@ def _load_credentials():
     load_dotenv(override=False)  # local .env as optional override
 
 
-_load_credentials()
+# NOTE: _load_credentials() is intentionally NOT called at module import time.
+# It is called once inside main() so that importing cli for tests does not
+# pollute the test environment with credentials.
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +61,17 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
     if config_path.exists():
         with config_path.open() as f:
             raw = yaml.safe_load(f) or {}
+    else:
+        # Fall back to bundled default config when no project-level config exists
+        try:
+            import importlib.resources
+            pkg_cfg = importlib.resources.files("aimandshoot") / "config.yaml"
+            with importlib.resources.as_file(pkg_cfg) as p:
+                if p.exists():
+                    with p.open() as f:
+                        raw = yaml.safe_load(f) or {}
+        except Exception:
+            pass
     raw.update({k: v for k, v in overrides.items() if v is not None})
     return OrchestratorConfig(
         root=root,
@@ -357,9 +374,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    # Load credentials and set up logging before anything else.
+    # Doing this here (not at module import time) prevents test pollution.
+    _load_credentials()
+    setup_logging()
+
     parser = build_parser()
     args = parser.parse_args()
     root = Path(args.project).resolve()
+
+    log.info("aimandshoot %s starting — command: %s  root: %s",
+             __version__, getattr(args, 'command', 'wizard'), root)
 
     if not args.command:
         cmd_wizard(root)
@@ -390,10 +415,10 @@ def cmd_wizard(root: Path) -> None:
     Interactive wizard — the primary UX. Launched when aimandshoot is run
     with no arguments. Mirrors the create-next-app flow.
     """
-    from .orchestrator import Orchestrator, _scan_existing_project
+    from .orchestrator import Orchestrator
 
     # ── Header ──────────────────────────────────────────────────────────
-    print("\n  aimandshoot v0.1.0")
+    print(f"\n  aimandshoot v{__version__}")
     print("  " + "─" * 42 + "\n")
 
     # ── Inline configure if no credentials found ────────────────────────
@@ -597,7 +622,7 @@ def cmd_wizard(root: Path) -> None:
 
         # Scan
         print("\n  Scanning...")
-        context = _scan_existing_project(root, respect_gi, protected)
+        context = Orchestrator.scan_existing_project(root, respect_gi, protected)
 
         # Count files scanned (rough)
         file_count = sum(

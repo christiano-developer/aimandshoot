@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .base import ToolConfig, ToolResult, resolve
+from .base import ToolConfig, ToolResult, resolve, _matches_never_write
 
 # Directories always excluded from listings
 _ALWAYS_EXCLUDE = {".venv", "__pycache__", ".git", "node_modules", ".mypy_cache"}
@@ -81,6 +81,9 @@ def _walk(
     ]
 
     for i, entry in enumerate(visible):
+        if entry.is_file() and _matches_never_write(entry.name):
+            continue
+
         is_last = i == len(visible) - 1
         connector = "└── " if is_last else "├── "
         suffix = "/" if entry.is_dir() else ""

@@ -8,6 +8,7 @@ All update_* methods push rendered markup to the TUI panels.
 
 from __future__ import annotations
 
+import copy
 import re
 import sys
 import threading
@@ -113,8 +114,10 @@ class Dashboard:
         app = get_app()
         if not app:
             return
+        # Take a snapshot of state under the lock so markup generation
+        # sees a consistent view even if another thread updates state.
         with self._lock:
-            s = self.state
+            s = copy.copy(self.state)
         remaining = max(0.0, s.budget_limit - s.session_cost)
         budget_pct = (
             (s.session_cost / s.budget_limit * 100) if s.budget_limit > 0 else 0
@@ -152,8 +155,9 @@ class Dashboard:
         app = get_app()
         if not app:
             return
+        # Snapshot state under lock before using it outside the lock
         with self._lock:
-            s = self.state
+            s = copy.copy(self.state)
         if not s.phases:
             app.set_plan("  [dim]No plan loaded yet.[/dim]")
             return

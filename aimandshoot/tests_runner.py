@@ -113,9 +113,9 @@ def run_tests(
 
     if not command or not command.strip():
         return TestResult(
-            passed=False,
-            output="",
-            exit_code=-1,
+            passed=True,
+            output="[INFO] No test command configured — skipping tests.",
+            exit_code=0,
             command=command,
         )
 

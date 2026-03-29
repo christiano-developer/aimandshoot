@@ -61,6 +61,9 @@ from .tests_runner import (
 from .tools.base import ToolConfig
 from .tools.str_replace import str_replace
 from .tools.write_file import write_file
+from .log import get_logger
+
+log = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # OrchestratorConfig
@@ -395,6 +398,11 @@ class Orchestrator:
             self._rollback_current_turn()
             return True
 
+        # Custom decision from TUI command palette
+        elif getattr(approval, "raw_decision", None) == "rollback_confirmed":
+            self._rollback_current_turn()
+            return True
+
         elif approval.decision == Decision.EDIT:
             if approval.edited_files:
                 for path_str, content in approval.edited_files.items():
@@ -506,6 +514,142 @@ class Orchestrator:
             snapshot_fn=lambda t, p: self.store.snapshot_file(t, p),
             turn=turn,
         )
+
+    # ------------------------------------------------------------------
+    # Existing-project scanning & init
+    # ------------------------------------------------------------------
+
+    def init_existing_project(
+        self,
+        goal: str,
+        context: str,
+        protected: list[str] = None,
+        stack: str = "",
+    ) -> None:
+        """
+        Init for an existing project: injects scanned context into the Opus prompt
+        so Opus can plan additions/changes without reading the filesystem itself.
+        """
+        self._pending_protected = protected or []
+        self.store.initialise()
+        self.dashboard.start()
+        self.dashboard.update_status(
+            operation="calling Opus to plan...", model="opus", status="running"
+        )
+
+        stack_hint = f"\nDetected stack: {stack}" if stack else ""
+        protected_note = (
+            f"\nProtected paths (never read or write): {', '.join(protected)}"
+            if protected
+            else ""
+        )
+
+        prompt = (
+            f"You are the Architect for aimandshoot.\n\n"
+            f"The user wants to ADD TO or MODIFY an existing project.\n\n"
+            f"GOAL: {goal}{stack_hint}{protected_note}\n\n"
+            f"Here is the current state of the project:\n\n"
+            f"{context}\n\n"
+            f"Decompose the goal into a master plan and phase subplans that build on "
+            f"the existing codebase. Preserve existing structure where possible.\n\n"
+            f"Identify the test command for this project if not already obvious.\n\n"
+            f"Common test commands:\n"
+            f"  Python/pytest:     python -m pytest tests/ -x -q\n"
+            f"  Node/Jest:         npm test\n"
+            f"  Node/Vitest:       npx vitest run\n"
+            f"  Go:                go test ./...\n"
+            f"  Ruby/RSpec:        bundle exec rspec\n"
+            f"  Rust:              cargo test\n\n"
+            f"Respond with exactly:\n"
+            f"<task_result>\n"
+            f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
+            f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
+            f"<master_plan>full master_plan.md content</master_plan>\n"
+            f"<subplans>\n"
+            f'<phase number="1">phase1.md content</phase>\n'
+            f"</subplans>\n"
+            f"</task_result>\n"
+            f"<plan_diff><master_plan_changed>true</master_plan_changed>"
+            f"<next_task>first task name and description</next_task></plan_diff>\n"
+            f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
+            f"<files_changed></files_changed></outcome_summary>"
+        )
+
+        try:
+            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            response = call_model(
+                prompt, OPUS, config=router_cfg, api_key=self.config.api_key
+            )
+        except RouterError as e:
+            self.dashboard.stop()
+            raise RuntimeError(f"Failed to call Opus for init: {e}") from e
+
+        record_turn_cost(
+            self.store,
+            0,
+            OPUS,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
+        )
+
+        self.dashboard.print(
+            f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}"
+        )
+        self.dashboard.stop()
+        self._apply_init_plan(response.text)
+        self.store.update_session(status="idle", opus_call_count=1)
+
+    @staticmethod
+    def scan_existing_project(
+        root: Path,
+        respect_gitignore: bool = True,
+        protected: list[str] = None,
+    ) -> str:
+        """
+        Scan an existing project and return a context string for Opus.
+        Collects: directory tree, dependency file, README.
+        Never reads secrets. Skips gitignored and protected paths.
+        Output is capped at ~8000 chars (~2000 tokens).
+        """
+        protected = protected or []
+        gitignore_patterns = _load_gitignore_patterns(root) if respect_gitignore else []
+
+        sections: list[str] = []
+        char_budget = 8000
+
+        # 1. Directory tree
+        tree_lines = _build_tree(root, gitignore_patterns, protected, respect_gitignore)
+        tree_text = "## Project Structure\n" + root.name + "/\n" + "\n".join(tree_lines)
+        sections.append(tree_text)
+        char_budget -= len(tree_text)
+
+        # 2. Dependency file
+        if char_budget > 500:
+            for dep_name in _DEPENDENCY_FILES:
+                dep_path = root / dep_name
+                if dep_path.exists():
+                    lines = dep_path.read_text(
+                        encoding="utf-8", errors="ignore"
+                    ).splitlines()[:100]
+                    dep_text = f"\n## Dependencies ({dep_name})\n" + "\n".join(lines)
+                    sections.append(dep_text)
+                    char_budget -= len(dep_text)
+                    break
+
+        # 3. README
+        if char_budget > 500:
+            readme = root / "README.md"
+            if readme.exists():
+                lines = readme.read_text(encoding="utf-8", errors="ignore").splitlines()[
+                    :80
+                ]
+                readme_text = "\n## README (first 80 lines)\n" + "\n".join(lines)
+                sections.append(readme_text)
+
+        return "\n".join(sections)
 
     def _apply_file_changes(self, turn: int, parsed) -> list:
         """Parse write_file and str_replace blocks from task_result."""
@@ -819,144 +963,3 @@ def _build_tree(
 
     _walk(root, 1, "")
     return lines
-
-
-def _scan_existing_project(
-    root: Path,
-    respect_gitignore: bool = True,
-    protected: list[str] = None,
-) -> str:
-    """
-    Scan an existing project and return a context string for Opus.
-    Collects: directory tree, dependency file, README.
-    Never reads secrets. Skips gitignored and protected paths.
-    Output is capped at ~8000 chars (~2000 tokens).
-    """
-    protected = protected or []
-    gitignore_patterns = _load_gitignore_patterns(root) if respect_gitignore else []
-
-    sections: list[str] = []
-    char_budget = 8000
-
-    # 1. Directory tree
-    tree_lines = _build_tree(root, gitignore_patterns, protected, respect_gitignore)
-    tree_text = "## Project Structure\n" + root.name + "/\n" + "\n".join(tree_lines)
-    sections.append(tree_text)
-    char_budget -= len(tree_text)
-
-    # 2. Dependency file
-    if char_budget > 500:
-        for dep_name in _DEPENDENCY_FILES:
-            dep_path = root / dep_name
-            if dep_path.exists():
-                lines = dep_path.read_text(
-                    encoding="utf-8", errors="ignore"
-                ).splitlines()[:100]
-                dep_text = f"\n## Dependencies ({dep_name})\n" + "\n".join(lines)
-                sections.append(dep_text)
-                char_budget -= len(dep_text)
-                break
-
-    # 3. README
-    if char_budget > 500:
-        readme = root / "README.md"
-        if readme.exists():
-            lines = readme.read_text(encoding="utf-8", errors="ignore").splitlines()[
-                :80
-            ]
-            readme_text = "\n## README (first 80 lines)\n" + "\n".join(lines)
-            sections.append(readme_text)
-
-    return "\n".join(sections)
-
-
-# Attach scanner as a module-level function accessible from cli.py
-Orchestrator._scan_existing_project = staticmethod(_scan_existing_project)
-
-
-# ---------------------------------------------------------------------------
-# init_existing_project — new public entry point
-# ---------------------------------------------------------------------------
-
-
-def _init_existing_project(
-    self,
-    goal: str,
-    context: str,
-    protected: list[str] = None,
-    stack: str = "",
-) -> None:
-    """
-    Init for an existing project: injects scanned context into the Opus prompt
-    so Opus can plan additions/changes without reading the filesystem itself.
-    """
-    self._pending_protected = protected or []
-    self.store.initialise()
-    self.dashboard.start()
-    self.dashboard.update_status(
-        operation="calling Opus to plan...", model="opus", status="running"
-    )
-
-    stack_hint = f"\nDetected stack: {stack}" if stack else ""
-    protected_note = (
-        f"\nProtected paths (never read or write): {', '.join(protected)}"
-        if protected
-        else ""
-    )
-
-    prompt = (
-        f"You are the Architect for aimandshoot.\n\n"
-        f"The user wants to ADD TO or MODIFY an existing project.\n\n"
-        f"GOAL: {goal}{stack_hint}{protected_note}\n\n"
-        f"Here is the current state of the project:\n\n"
-        f"{context}\n\n"
-        f"Decompose the goal into a master plan and phase subplans that build on "
-        f"the existing codebase. Preserve existing structure where possible.\n\n"
-        f"Identify the test command for this project if not already obvious.\n\n"
-        f"Common test commands:\n"
-        f"  Python/pytest:     python -m pytest tests/ -x -q\n"
-        f"  Node/Jest:         npm test\n"
-        f"  Node/Vitest:       npx vitest run\n"
-        f"  Go:                go test ./...\n"
-        f"  Ruby/RSpec:        bundle exec rspec\n"
-        f"  Rust:              cargo test\n\n"
-        f"Respond with exactly:\n"
-        f"<task_result>\n"
-        f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
-        f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
-        f"<master_plan>full master_plan.md content</master_plan>\n"
-        f"<subplans>\n"
-        f'<phase number="1">phase1.md content</phase>\n'
-        f"</subplans>\n"
-        f"</task_result>\n"
-        f"<plan_diff><master_plan_changed>true</master_plan_changed>"
-        f"<next_task>first task name and description</next_task></plan_diff>\n"
-        f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
-        f"<files_changed></files_changed></outcome_summary>"
-    )
-
-    try:
-        router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
-        response = call_model(
-            prompt, OPUS, config=router_cfg, api_key=self.config.api_key
-        )
-    except RouterError as e:
-        self.dashboard.stop()
-        raise RuntimeError(f"Failed to call Opus for init: {e}") from e
-
-    record_turn_cost(
-        self.store,
-        0,
-        OPUS,
-        response.input_tokens,
-        response.output_tokens,
-        response.cost,
-    )
-
-    self.dashboard.print(f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}")
-    self.dashboard.stop()
-    self._apply_init_plan(response.text)
-    self.store.update_session(status="idle", opus_call_count=1)
-
-
-Orchestrator.init_existing_project = _init_existing_project

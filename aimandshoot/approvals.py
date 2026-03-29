@@ -179,6 +179,12 @@ def _parse_decision(raw: str, file_diffs: list) -> ApprovalResult:
         note = raw[7:].strip() or None
         return ApprovalResult(decision=Decision.REJECT, reject_note=note)
 
+    if raw == "rollback_confirmed":
+        # Pass through raw decision for the orchestrator to handle
+        res = ApprovalResult(decision=Decision.PAUSE) # placeholder
+        res.raw_decision = "rollback_confirmed"
+        return res
+
     decision = _KEY_MAP.get(raw)
     if decision is None:
         return ApprovalResult(decision=Decision.PAUSE)

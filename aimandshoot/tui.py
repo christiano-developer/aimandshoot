@@ -22,7 +22,7 @@ from typing import Optional
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Input, Label, Static
+from textual.widgets import Input, Label, Static, OptionList
 
 _app_instance: Optional["AimandshootApp"] = None
 
@@ -87,9 +87,25 @@ class AimandshootApp(App):
         padding: 0 0;
     }
 
-    #action-input {
+    #note-input {
         height: 3;
-        border: round #f4a261;
+        border: round #2dc653;
+    }
+
+    #command-palette {
+        display: none;
+        height: 10;
+        width: 60;
+        border: round #3a86ff;
+        background: #111;
+        color: #e0e0e0;
+        layer: overlay;
+        offset-y: -5;
+        dock: bottom;
+    }
+
+    Screen {
+        layers: base overlay;
     }
 
     #confirm-row {
@@ -99,6 +115,7 @@ class AimandshootApp(App):
         padding: 0 2;
         display: none;
     }
+
 
     #confirm-label {
         height: 2;
@@ -140,6 +157,14 @@ class AimandshootApp(App):
         self._decision: Optional[str] = None
         self._event = threading.Event()
         self._plan_store = None  # injected by orchestrator via set_store()
+        self._commands = [
+            ("/do ", "Execute mode — inject as next task"),
+            ("/plan ", "Discuss mode — sends to Opus"),
+            ("/skip", "Skip current task"),
+            ("/rollback", "Rollback last turn"),
+            ("/pause", "Pause session"),
+            ("/help", "Show available commands"),
+        ]
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top-row"):
@@ -194,6 +219,7 @@ class AimandshootApp(App):
                 id="confirm-hint",
                 markup=True,
             )
+        yield OptionList(id="command-palette")
 
     def on_mount(self) -> None:
         global _app_instance
@@ -292,18 +318,62 @@ class AimandshootApp(App):
     # Key handling
     # ------------------------------------------------------------------
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "note-input":
+            return
+
+        val = event.value
+        palette = self.query_one("#command-palette", OptionList)
+
+        if val.startswith("/"):
+            palette.display = True
+            palette.clear_options()
+            matches = [c for c in self._commands if c[0].startswith(val)]
+            if matches:
+                for cmd, desc in matches:
+                    palette.add_option(f"{cmd:<10} [dim]{desc}[/dim]")
+            else:
+                palette.display = False
+        else:
+            palette.display = False
+
     def on_key(self, event: events.Key) -> None:
         if not self._waiting:
             return
 
         action_row_visible = self.query_one("#action-row").display
         confirm_row_visible = self.query_one("#confirm-row").display
+        palette = self.query_one("#command-palette", OptionList)
+
+        # ── Command Palette navigation ──
+        if palette.display and self.query_one("#note-input").has_focus:
+            if event.key == "up":
+                palette.action_cursor_up()
+                event.stop()
+                return
+            elif event.key == "down":
+                palette.action_cursor_down()
+                event.stop()
+                return
+            elif event.key == "enter":
+                idx = palette.highlighted
+                if idx is not None:
+                    cmd_text = self._commands[idx][0]
+                    self.query_one("#note-input", Input).value = cmd_text
+                    palette.display = False
+                    event.stop()
+                return
 
         # ── In confirm (replan y/n) state ──
         if confirm_row_visible:
             if event.key == "y":
                 self._waiting = False
-                self._decision = "o"  # confirmed replan
+                if self._decision == "rollback_pending":
+                    # Actual rollback happens in orchestrator or we can do it here if we have store
+                    # Let's signal 'rollback' to wait_for_decision
+                    self._decision = "rollback_confirmed"
+                else:
+                    self._decision = "o"  # confirmed replan
                 self._show_menu_state()
                 self._event.set()
                 event.stop()
@@ -370,17 +440,83 @@ class AimandshootApp(App):
         elif event.input.id == "note-input":
             note = event.value.strip()
             store = self._get_store()
-            if store and note:
+            if not store:
+                return
+
+            if note.startswith("/"):
+                self._handle_slash_command(note, store)
+                event.input.clear()
+                return
+
+            if note:
                 store.write_human_note(note)
                 self.query_one("#note-label", Label).update(
                     f"  [bold green]✔ Note saved:[/bold green] {note[:60]}"
                 )
-            elif store and not note:
+            else:
                 store.clear_human_note()
                 self.query_one("#note-label", Label).update(
                     "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):"
                 )
             self.screen.set_focus(None)
+
+    def _handle_slash_command(self, note: str, store) -> None:
+        cmd_parts = note.split(" ", 1)
+        cmd = cmd_parts[0].lower()
+        args = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+
+        if cmd == "/do":
+            if args:
+                store.write_current_task(args)
+                store.append_audit("human_command", {"command": "/do", "args": args})
+                self.query_one("#note-label", Label).update(f"  [bold blue]✔ Task set:[/bold blue] {args[:60]}")
+            else:
+                self.query_one("#note-label", Label).update("[red]✖ /do requires a task description[/red]")
+
+        elif cmd == "/plan":
+            if args:
+                store.write_human_note(args)
+                store.append_audit("human_command", {"command": "/plan", "args": args})
+                self.query_one("#note-label", Label).update(f"  [bold blue]✔ Planning note set:[/bold blue] {args[:60]}")
+            else:
+                self.query_one("#note-label", Label).update("[red]✖ /plan requires a note[/red]")
+
+        elif cmd == "/skip":
+            session = store.read_session()
+            phase = session.get("active_phase", 1)
+            # Try to get current task name from current_task.md
+            current_task_raw = store.read_current_task()
+            task_name = "unknown"
+            for line in current_task_raw.splitlines():
+                line = line.strip().lstrip("#").strip()
+                if line:
+                    task_name = line
+                    break
+            
+            store.update_subplan_task_status(phase, task_name, "complete")
+            store.clear_current_task()
+            store.append_audit("human_command", {"command": "/skip", "task": task_name})
+            self.query_one("#note-label", Label).update(f"  [bold yellow]✔ Skipped:[/bold yellow] {task_name[:40]}")
+
+        elif cmd == "/rollback":
+            # Repurpose replan confirm row for rollback
+            self._decision = "rollback_pending" # Internal state
+            self.query_one("#confirm-label", Label).update(
+                "  [bold red]⚠ Rollback last turn?[/bold red]\n"
+                "  This will undo all file changes and reset the turn counter."
+            )
+            self._show_replan_state()
+
+        elif cmd == "/pause":
+            self._waiting = False
+            self._decision = "p"
+            self._event.set()
+
+        elif cmd == "/help":
+            help_text = "Commands: " + "  ".join(c[0].strip() for c in self._commands)
+            self.query_one("#note-label", Label).update(f"[dim]{help_text}[/dim]")
+
+        self.screen.set_focus(None)
 
     # ------------------------------------------------------------------
     # Lifecycle

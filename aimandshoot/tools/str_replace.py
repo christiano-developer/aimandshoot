@@ -61,9 +61,11 @@ def str_replace(
     if path.is_dir():
         return ToolResult(ok=False, error=f"'{path_str}' is a directory.")
 
-    # Read
+    # Read and normalize
     try:
-        original = path.read_text(encoding="utf-8")
+        original = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        old_str = old_str.replace("\r\n", "\n")
+        new_str = new_str.replace("\r\n", "\n")
     except OSError as e:
         return ToolResult(ok=False, error=f"Could not read '{path_str}': {e}")
 

@@ -12,16 +12,21 @@ dependencies = [
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "textual>=0.60.0",
-    "google-auth>=2.0",
     "questionary>=2.0",
+    # google-auth is NOT listed here — it is pulled in transitively by
+    # anthropic[vertex] and is only needed for the Vertex AI provider.
+    # See the [vertex] optional below.
 ]
 
 [project.optional-dependencies]
+# Install with: pip install "aimandshoot[vertex]"
 vertex = [
     "anthropic[vertex]>=0.40.0",
+    "google-auth>=2.0",
 ]
 dev = [
     "pytest>=8.0",
+    "pytest-mock>=3.0",
 ]
 
 [project.scripts]

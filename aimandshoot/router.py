@@ -35,6 +35,10 @@ from typing import Optional
 
 import anthropic
 
+from .log import get_logger
+
+log = get_logger(__name__)
+
 # ---------------------------------------------------------------------------
 # Model identifiers (same on both providers)
 # ---------------------------------------------------------------------------
@@ -176,7 +180,13 @@ def call_model(
         config = RouterConfig()
 
     resolved_provider = _resolve_provider(provider)
-    client = _build_client(resolved_provider, api_key, vertex_project_id, vertex_region)
+    client = _build_client(
+        resolved_provider,
+        api_key,
+        vertex_project_id,
+        vertex_region,
+        timeout=config.timeout,
+    )
 
     # Build message content — with or without cache blocks
     effective_cached = (
@@ -322,6 +332,7 @@ def _build_client(
     api_key: Optional[str],
     vertex_project_id: Optional[str],
     vertex_region: Optional[str],
+    timeout: float = 120.0,
 ):
     """Construct the correct Anthropic client for the provider."""
     if provider == "anthropic":
@@ -330,7 +341,7 @@ def _build_client(
             raise RouterError(
                 "provider=anthropic requires ANTHROPIC_API_KEY in .env or passed as api_key."
             )
-        return anthropic.Anthropic(api_key=key)
+        return anthropic.Anthropic(api_key=key, timeout=timeout)
 
     if provider == "mock":
         mode = os.environ.get("MOCK_MODE", "realistic").lower()

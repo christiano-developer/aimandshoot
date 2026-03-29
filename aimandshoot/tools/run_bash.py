@@ -5,21 +5,64 @@ Safety constraints:
   - Commands run with cwd=project_root, never outside it
   - Hard timeout (default 30s) kills runaway processes
   - Sandbox mode prints what would run without executing
+  - Dangerous destructive commands are unconditionally blocked
   - stdout + stderr are both captured and returned
-  - Non-zero exit codes set ok=False with the stderr as error
+  - Non-zero exit codes set ok=False
 
-This tool is intentionally simple — it does not attempt to sandbox
-arbitrary shell commands beyond the cwd and timeout constraints.
-The human approval gate is the primary safety mechanism for bash calls.
+The DANGEROUS_PATTERNS blocklist prevents the most common classes of
+catastrophic commands (disk wipe, fork bombs, piped arbitrary execution).
+This is a defence-in-depth measure — the human approval gate remains the
+primary safety mechanism, especially in manual approval mode.
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 
 from .base import ToolConfig, ToolResult
 
 DEFAULT_TIMEOUT = 30  # seconds
+
+# ---------------------------------------------------------------------------
+# Dangerous command blocklist — unconditionally rejected before execution.
+# Patterns are matched against the full command string (case-insensitive).
+# ---------------------------------------------------------------------------
+
+_DANGEROUS_PATTERNS: list[str] = [
+    r"rm\s+(-[^\s]*f[^\s]*|-[^\s]*r[^\s]*)\s+/",  # rm -rf /, rm -fr /, etc.
+    r"rm\s+--no-preserve-root",                     # rm --no-preserve-root /
+    r":\s*\(\)\s*\{",                               # fork bomb :(){:|:&};:
+    r"\|\s*&\s*:",                                  # fork bomb pipe variant
+    r"dd\s+if=",                                    # dd overwriting raw device
+    r"mkfs\.",                                      # format filesystem
+    r">\s*/dev/[sh]d",                              # wipe raw disk via redirect
+    r"chmod\s+(-R\s+)?[0-7]*7\s+/",               # chmod 777 /
+    r"curl\s+.*\|\s*(ba)?sh",                      # curl | bash
+    r"wget\s+.*\|\s*(ba)?sh",                      # wget | bash
+    r"python\d*\s+-c\s+.*exec\s*\(",              # python -c "exec(...)"
+    r"eval\s+\$\(",                                # eval $(...)
+    r"shred\s+",                                   # shred — irreversible wipe
+    r">\s*/etc/",                                  # redirect into /etc/
+]
+
+_COMPILED_DANGEROUS = [
+    re.compile(p, re.IGNORECASE) for p in _DANGEROUS_PATTERNS
+]
+
+
+def _is_dangerous(command: str) -> str | None:
+    """
+    Return a description string if the command matches a dangerous pattern,
+    or None if the command looks safe to run.
+    """
+    for pattern in _COMPILED_DANGEROUS:
+        if pattern.search(command):
+            return (
+                f"Command blocked — matches dangerous pattern '{pattern.pattern}'. "
+                "If this command is intentional, run it manually."
+            )
+    return None
 
 
 def run_bash(
@@ -37,11 +80,16 @@ def run_bash(
 
     Returns:
         ToolResult with ok=True and output=stdout+stderr on success (exit 0).
-        ToolResult with ok=False and error=stderr if exit code != 0.
-        ToolResult with ok=False if the command times out.
+        ToolResult with ok=False if the command is dangerous, times out,
+        fails to launch, or exits with a non-zero code.
     """
     if not command or not command.strip():
         return ToolResult(ok=False, error="Empty command.")
+
+    # Blocklist check — always applied, even in sandbox mode
+    danger = _is_dangerous(command)
+    if danger:
+        return ToolResult(ok=False, error=danger, blocked=True)
 
     # Sandbox — report without executing
     if config.sandbox:
