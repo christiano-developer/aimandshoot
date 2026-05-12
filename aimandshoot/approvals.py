@@ -12,7 +12,7 @@ import difflib
 import os
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Optional
@@ -24,7 +24,6 @@ class Decision(Enum):
     EDIT = auto()
     PAUSE = auto()
     REPLAN = auto()
-    SANDBOX = auto()
 
 
 @dataclass
@@ -32,6 +31,7 @@ class ApprovalResult:
     decision: Decision
     reject_note: Optional[str] = None
     edited_files: Optional[dict] = None
+    raw_decision: Optional[str] = None
 
 
 @dataclass
@@ -170,7 +170,6 @@ _KEY_MAP = {
     "a": Decision.APPROVE,
     "p": Decision.PAUSE,
     "o": Decision.REPLAN,
-    "s": Decision.SANDBOX,
 }
 
 
@@ -181,7 +180,7 @@ def _parse_decision(raw: str, file_diffs: list) -> ApprovalResult:
 
     if raw == "rollback_confirmed":
         # Pass through raw decision for the orchestrator to handle
-        res = ApprovalResult(decision=Decision.PAUSE) # placeholder
+        res = ApprovalResult(decision=Decision.PAUSE)  # placeholder
         res.raw_decision = "rollback_confirmed"
         return res
 

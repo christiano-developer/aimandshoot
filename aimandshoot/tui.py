@@ -11,7 +11,6 @@ Decisions:
   e  → edit (not supported in TUI mode, auto-approves)
   p  → pause
   o  → replan (shows inline confirmation panel)
-  s  → sandbox replay
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from typing import Optional
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Input, Label, Static, OptionList
+from textual.widgets import Input, Label, OptionList, Static
 
 _app_instance: Optional["AimandshootApp"] = None
 
@@ -45,7 +44,7 @@ class AimandshootApp(App):
 
     #plan-panel {
         width: 3fr;
-        border: round #3a86ff;
+        border-top: solid #3a86ff;
         padding: 0 1;
         overflow-y: auto;
         color: #e0e0e0;
@@ -53,14 +52,22 @@ class AimandshootApp(App):
 
     #status-panel {
         width: 2fr;
-        border: round #8338ec;
+        border-top: solid #8338ec;
         padding: 0 1;
         color: #e0e0e0;
     }
 
+    #task-queue-panel {
+        height: 7;
+        border-top: solid #06d6a0;
+        padding: 0 1;
+        overflow: hidden;
+        color: #cccccc;
+    }
+
     #summary-panel {
         height: 1fr;
-        border: round #444;
+        border-top: solid #444;
         padding: 0 1;
         overflow: hidden;
         color: #cccccc;
@@ -172,6 +179,7 @@ class AimandshootApp(App):
                 "  [dim]No plan loaded yet.[/dim]", id="plan-panel", markup=True
             )
             yield Static("  [dim]Status:[/dim]  idle", id="status-panel", markup=True)
+        yield Static("  [dim]Task Queue[/dim]", id="task-queue-panel", markup=True)
         yield Static(
             "  [dim]Waiting for first turn...[/dim]", id="summary-panel", markup=True
         )
@@ -180,7 +188,6 @@ class AimandshootApp(App):
             "[bold red][r][/bold red] Reject  "
             "[bold magenta][p][/bold magenta] Pause  "
             "[bold blue][o][/bold blue] Replan  "
-            "[dim][s][/dim] Sandbox  "
             "[bold green][n][/bold green] Note",
             id="menu-bar",
             markup=True,
@@ -241,10 +248,11 @@ class AimandshootApp(App):
         # Fallback: try to get from orchestrator thread via global app ref
         try:
             import os
+            from pathlib import Path
 
             from .plan_store import PlanStore
 
-            root = os.getcwd()
+            root = Path(os.getcwd())
             ps = PlanStore(root)
             if ps.is_initialised():
                 self._plan_store = ps
@@ -267,6 +275,11 @@ class AimandshootApp(App):
             lambda: self.query_one("#status-panel", Static).update(markup)
         )
 
+    def set_task_queue(self, markup: str) -> None:
+        self.call_from_thread(
+            lambda: self.query_one("#task-queue-panel", Static).update(markup)
+        )
+
     def set_summary(self, markup: str) -> None:
         self.call_from_thread(
             lambda: self.query_one("#summary-panel", Static).update(markup)
@@ -286,7 +299,7 @@ class AimandshootApp(App):
         self._waiting = True
         self.call_from_thread(self._show_menu_state)
         self._event.wait()
-        return self._decision
+        return self._decision or ""
 
     # ------------------------------------------------------------------
     # UI state transitions (all called from main/TUI thread)
@@ -411,7 +424,7 @@ class AimandshootApp(App):
             return
 
         # ── Normal menu state ──
-        if event.key in ("a", "p", "s"):
+        if event.key in ("a", "p"):
             self._waiting = False
             self._decision = event.key
             self._event.set()
@@ -469,17 +482,25 @@ class AimandshootApp(App):
             if args:
                 store.write_current_task(args)
                 store.append_audit("human_command", {"command": "/do", "args": args})
-                self.query_one("#note-label", Label).update(f"  [bold blue]✔ Task set:[/bold blue] {args[:60]}")
+                self.query_one("#note-label", Label).update(
+                    f"  [bold blue]✔ Task set:[/bold blue] {args[:60]}"
+                )
             else:
-                self.query_one("#note-label", Label).update("[red]✖ /do requires a task description[/red]")
+                self.query_one("#note-label", Label).update(
+                    "[red]✖ /do requires a task description[/red]"
+                )
 
         elif cmd == "/plan":
             if args:
                 store.write_human_note(args)
                 store.append_audit("human_command", {"command": "/plan", "args": args})
-                self.query_one("#note-label", Label).update(f"  [bold blue]✔ Planning note set:[/bold blue] {args[:60]}")
+                self.query_one("#note-label", Label).update(
+                    f"  [bold blue]✔ Planning note set:[/bold blue] {args[:60]}"
+                )
             else:
-                self.query_one("#note-label", Label).update("[red]✖ /plan requires a note[/red]")
+                self.query_one("#note-label", Label).update(
+                    "[red]✖ /plan requires a note[/red]"
+                )
 
         elif cmd == "/skip":
             session = store.read_session()
@@ -492,15 +513,17 @@ class AimandshootApp(App):
                 if line:
                     task_name = line
                     break
-            
+
             store.update_subplan_task_status(phase, task_name, "complete")
             store.clear_current_task()
             store.append_audit("human_command", {"command": "/skip", "task": task_name})
-            self.query_one("#note-label", Label).update(f"  [bold yellow]✔ Skipped:[/bold yellow] {task_name[:40]}")
+            self.query_one("#note-label", Label).update(
+                f"  [bold yellow]✔ Skipped:[/bold yellow] {task_name[:40]}"
+            )
 
         elif cmd == "/rollback":
             # Repurpose replan confirm row for rollback
-            self._decision = "rollback_pending" # Internal state
+            self._decision = "rollback_pending"  # Internal state
             self.query_one("#confirm-label", Label).update(
                 "  [bold red]⚠ Rollback last turn?[/bold red]\n"
                 "  This will undo all file changes and reset the turn counter."

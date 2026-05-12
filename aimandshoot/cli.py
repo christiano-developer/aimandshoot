@@ -22,6 +22,7 @@ import questionary
 import yaml
 from dotenv import load_dotenv
 
+from . import __version__
 from .audit import (
     format_audit_events,
     format_cost_report,
@@ -33,7 +34,6 @@ from .log import get_logger, setup_logging
 from .orchestrator import Orchestrator, OrchestratorConfig
 from .plan_store import PlanStore
 from .snapshots import RollbackError, rollback_last, rollback_to
-from . import __version__
 
 log = get_logger(__name__)
 
@@ -65,6 +65,7 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         # Fall back to bundled default config when no project-level config exists
         try:
             import importlib.resources
+
             pkg_cfg = importlib.resources.files("aimandshoot") / "config.yaml"
             with importlib.resources.as_file(pkg_cfg) as p:
                 if p.exists():
@@ -100,7 +101,12 @@ def cmd_init(args, root: Path) -> None:
     """Init runs without TUI — it's a one-shot command."""
     config = load_config(root, {"sandbox": getattr(args, "sandbox", False)})
     orch = Orchestrator(config)
-    orch.init_project(args.goal, stack=getattr(args, "stack", ""))
+
+    context = ""
+    if root.exists() and any(p for p in root.iterdir() if not p.name.startswith(".")):
+        context = Orchestrator.scan_existing_project(root)
+
+    orch.init_project(args.goal, stack=getattr(args, "stack", ""), context=context)
     session = orch.store.read_session()
     if session.get("opus_call_count", 0) > 0:
         plan_preview = orch.store.read_master_plan()[:2000]
@@ -144,7 +150,7 @@ def cmd_status(args, root: Path) -> None:
         sys.exit(1)
     session = store.read_session()
     sc = get_session_cost(store)
-    print(f"\n── aimandshoot status ─────────────────────────────")
+    print("\n── aimandshoot status ─────────────────────────────")
     print(f"  Status       : {session.get('status', 'unknown')}")
     print(f"  Turn         : {session.get('turn', 0)}")
     print(f"  Active phase : {session.get('active_phase', '—')}")
@@ -383,8 +389,12 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(args.project).resolve()
 
-    log.info("aimandshoot %s starting — command: %s  root: %s",
-             __version__, getattr(args, 'command', 'wizard'), root)
+    log.info(
+        "aimandshoot %s starting — command: %s  root: %s",
+        __version__,
+        getattr(args, "command", "wizard"),
+        root,
+    )
 
     if not args.command:
         cmd_wizard(root)
@@ -595,7 +605,19 @@ def cmd_wizard(root: Path) -> None:
             },
         )
         orch = Orchestrator(config)
-        orch.init_project(goal=goal, stack=stack)
+
+        is_empty = True
+        if root.exists():
+            for item in root.iterdir():
+                if not item.name.startswith("."):
+                    is_empty = False
+                    break
+
+        context = ""
+        if not is_empty:
+            context = Orchestrator.scan_existing_project(root)
+
+        orch.init_project(goal=goal, stack=stack, context=context)
         _run_with_tui(orch)
         return
 
@@ -652,7 +674,7 @@ def cmd_wizard(root: Path) -> None:
         print(f"  ✔ Scanned ~{file_count} entries")
         if protected:
             print(f"  ✔ Protected: {', '.join(protected)}")
-        print(f"  ✔ .env and secret files always excluded\n")
+        print("  ✔ .env and secret files always excluded\n")
 
         budget_str = questionary.text("Budget limit USD?", default="10.00").ask()
         if budget_str is None:
@@ -697,7 +719,7 @@ def cmd_wizard(root: Path) -> None:
             },
         )
         orch = Orchestrator(config)
-        orch.init_existing_project(
+        orch.init_project(
             goal=goal,
             context=context,
             protected=protected,

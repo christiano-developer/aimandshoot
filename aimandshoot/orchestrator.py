@@ -40,6 +40,7 @@ from .audit import (
     record_turn_cost,
 )
 from .dashboard import Dashboard
+from .log import get_logger
 from .parser import ParseError, parse_response
 from .plan_store import PlanStore
 from .router import OPUS, SONNET, RouterConfig, RouterError, call_model
@@ -61,7 +62,6 @@ from .tests_runner import (
 from .tools.base import ToolConfig
 from .tools.str_replace import str_replace
 from .tools.write_file import write_file
-from .log import get_logger
 
 log = get_logger(__name__)
 
@@ -128,7 +128,11 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def init_project(
-        self, goal: str, stack: str = "", protected: Optional[list] = None
+        self,
+        goal: str,
+        stack: str = "",
+        protected: Optional[list[str]] = None,
+        context: str = "",
     ) -> None:
         """Call Opus to decompose the goal into a master plan and subplans."""
         self._pending_protected = protected or []
@@ -138,36 +142,78 @@ class Orchestrator:
             operation="calling Opus to plan...", model="opus", status="running"
         )
 
-        stack_hint = f"\nTech stack preference: {stack}" if stack else ""
-
-        prompt = (
-            f"You are the Architect for aimandshoot.\n\n"
-            f"Decompose this goal into a master plan and phase subplans.\n\n"
-            f"GOAL: {goal}{stack_hint}\n\n"
-            f"First, identify the best tech stack for this goal (language, framework, "
-            f"key libraries). Then choose the appropriate test command for that stack.\n\n"
-            f"Common test commands:\n"
-            f"  Python/pytest:     python -m pytest tests/ -x -q\n"
-            f"  Node/Jest:         npm test\n"
-            f"  Node/Vitest:       npx vitest run\n"
-            f"  Go:                go test ./...\n"
-            f"  Ruby/RSpec:        bundle exec rspec\n"
-            f"  Rust:              cargo test\n"
-            f"  No tests yet:      (leave empty)\n\n"
-            f"Respond with exactly:\n"
-            f"<task_result>\n"
-            f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
-            f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
-            f"<master_plan>full master_plan.md content</master_plan>\n"
-            f"<subplans>\n"
-            f'<phase number="1">phase1.md content</phase>\n'
-            f"</subplans>\n"
-            f"</task_result>\n"
-            f"<plan_diff><master_plan_changed>true</master_plan_changed>"
-            f"<next_task>first task name and description</next_task></plan_diff>\n"
-            f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
-            f"<files_changed></files_changed></outcome_summary>"
-        )
+        if context:
+            stack_hint = f"\nDetected stack: {stack}" if stack else ""
+            protected_note = (
+                f"\nProtected paths (never read or write): {', '.join(protected)}"
+                if protected
+                else ""
+            )
+            prompt = (
+                f"You are the Architect for aimandshoot.\n\n"
+                f"The user wants to ADD TO or MODIFY an existing project.\n\n"
+                f"GOAL: {goal}{stack_hint}{protected_note}\n\n"
+                f"Here is the current state of the project:\n\n"
+                f"{context}\n\n"
+                f"Decompose the goal into a master plan and phase subplans that build on "
+                f"the existing codebase. Preserve existing structure where possible.\n\n"
+                f"Identify the test command for this project if not already obvious.\n\n"
+                f"Common test commands:\n"
+                f"  Python/pytest:     python -m pytest tests/ -x -q\n"
+                f"  Node/Jest:         npm test\n"
+                f"  Node/Vitest:       npx vitest run\n"
+                f"  Go:                go test ./...\n"
+                f"  Ruby/RSpec:        bundle exec rspec\n"
+                f"  Rust:              cargo test\n\n"
+                f"Respond with exactly:\n"
+                f"<task_result>\n"
+                f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
+                f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
+                f"<master_plan>full master_plan.md content</master_plan>\n"
+                f"<subplans>\n"
+                f'<phase number="1">phase1.md content</phase>\n'
+                f"</subplans>\n"
+                f"</task_result>\n"
+                f"<plan_diff><master_plan_changed>true</master_plan_changed>"
+                f"<next_task>first task name and description</next_task></plan_diff>\n"
+                f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
+                f"<files_changed></files_changed></outcome_summary>"
+            )
+        else:
+            stack_hint = f"\nTech stack preference: {stack}" if stack else ""
+            protected_note = (
+                f"\nProtected paths (never read or write): {', '.join(protected)}"
+                if protected
+                else ""
+            )
+            prompt = (
+                f"You are the Architect for aimandshoot.\n\n"
+                f"Decompose this goal into a master plan and phase subplans.\n\n"
+                f"GOAL: {goal}{stack_hint}{protected_note}\n\n"
+                f"First, identify the best tech stack for this goal (language, framework, "
+                f"key libraries). Then choose the appropriate test command for that stack.\n\n"
+                f"Common test commands:\n"
+                f"  Python/pytest:     python -m pytest tests/ -x -q\n"
+                f"  Node/Jest:         npm test\n"
+                f"  Node/Vitest:       npx vitest run\n"
+                f"  Go:                go test ./...\n"
+                f"  Ruby/RSpec:        bundle exec rspec\n"
+                f"  Rust:              cargo test\n"
+                f"  No tests yet:      (leave empty)\n\n"
+                f"Respond with exactly:\n"
+                f"<task_result>\n"
+                f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
+                f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
+                f"<master_plan>full master_plan.md content</master_plan>\n"
+                f"<subplans>\n"
+                f'<phase number="1">phase1.md content</phase>\n'
+                f"</subplans>\n"
+                f"</task_result>\n"
+                f"<plan_diff><master_plan_changed>true</master_plan_changed>"
+                f"<next_task>first task name and description</next_task></plan_diff>\n"
+                f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
+                f"<files_changed></files_changed></outcome_summary>"
+            )
 
         try:
             router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
@@ -220,6 +266,71 @@ class Orchestrator:
     # Main loop
     # ------------------------------------------------------------------
 
+    def _sync_dashboard_plan(self) -> None:
+        from .dashboard import parse_plan_for_dashboard
+        from .tui import get_app
+
+        session = self.store.read_session()
+        active_phase = session.get("active_phase")
+        active_task = self._get_task_name()
+
+        subplan_texts = {
+            p: self.store.read_subplan(p) for p in self.store.list_subplans()
+        }
+        phases = parse_plan_for_dashboard(
+            self.store.read_master_plan(),
+            subplan_texts,
+            active_phase=active_phase,
+            active_task=active_task,
+        )
+        self.dashboard.update_plan(
+            phases=phases,
+            active_phase=active_phase,
+            active_task=active_task,
+        )
+
+        app = get_app()
+        if not app:
+            return
+
+        if not active_phase:
+            app.set_task_queue("  [dim]Task Queue[/dim]\n  [dim]No active phase.[/dim]")
+            return
+
+        active_phase_data = next(
+            (p for p in phases if p["number"] == active_phase), None
+        )
+        if not active_phase_data:
+            app.set_task_queue(
+                "  [dim]Task Queue[/dim]\n  [dim]Phase data missing.[/dim]"
+            )
+            return
+
+        tasks = active_phase_data["tasks"]
+        active_idx = -1
+        for i, t in enumerate(tasks):
+            if t["status"] == "active":
+                active_idx = i
+                break
+
+        if active_idx == -1:
+            app.set_task_queue("  [dim]Task Queue[/dim]\n  [dim]No active task.[/dim]")
+            return
+
+        start_idx = max(0, active_idx - 2)
+        end_idx = min(len(tasks), active_idx + 3)
+
+        lines = ["  [dim]Task Queue[/dim]"]
+        for i in range(start_idx, end_idx):
+            t = tasks[i]
+            if t["status"] == "complete":
+                lines.append(f"  [dim][x] {t['name']}[/dim]")
+            elif t["status"] == "active":
+                lines.append(f"  [bold green]-> {t['name']}[/bold green]")
+            else:
+                lines.append(f"  [ ] {t['name']}")
+        app.set_task_queue("\n".join(lines))
+
     def _main_loop(self) -> None:
         # Inject store into TUI so human notes can be written directly
         from .tui import get_app
@@ -229,6 +340,8 @@ class Orchestrator:
             app.set_store(self.store)
 
         while True:
+            self._sync_dashboard_plan()
+
             # Budget check
             status = enforce_budget(
                 self.store,
@@ -417,12 +530,6 @@ class Orchestrator:
         elif approval.decision == Decision.REPLAN:
             return self._escalate_to_opus(task_name, retry_status.history)
 
-        elif approval.decision == Decision.SANDBOX:
-            self.dashboard.print(
-                "[dim]Sandbox replay: re-run with --sandbox flag.[/dim]"
-            )
-            return True
-
         return True
 
     # ------------------------------------------------------------------
@@ -516,97 +623,14 @@ class Orchestrator:
         )
 
     # ------------------------------------------------------------------
-    # Existing-project scanning & init
+    # Existing-project scanning
     # ------------------------------------------------------------------
-
-    def init_existing_project(
-        self,
-        goal: str,
-        context: str,
-        protected: list[str] = None,
-        stack: str = "",
-    ) -> None:
-        """
-        Init for an existing project: injects scanned context into the Opus prompt
-        so Opus can plan additions/changes without reading the filesystem itself.
-        """
-        self._pending_protected = protected or []
-        self.store.initialise()
-        self.dashboard.start()
-        self.dashboard.update_status(
-            operation="calling Opus to plan...", model="opus", status="running"
-        )
-
-        stack_hint = f"\nDetected stack: {stack}" if stack else ""
-        protected_note = (
-            f"\nProtected paths (never read or write): {', '.join(protected)}"
-            if protected
-            else ""
-        )
-
-        prompt = (
-            f"You are the Architect for aimandshoot.\n\n"
-            f"The user wants to ADD TO or MODIFY an existing project.\n\n"
-            f"GOAL: {goal}{stack_hint}{protected_note}\n\n"
-            f"Here is the current state of the project:\n\n"
-            f"{context}\n\n"
-            f"Decompose the goal into a master plan and phase subplans that build on "
-            f"the existing codebase. Preserve existing structure where possible.\n\n"
-            f"Identify the test command for this project if not already obvious.\n\n"
-            f"Common test commands:\n"
-            f"  Python/pytest:     python -m pytest tests/ -x -q\n"
-            f"  Node/Jest:         npm test\n"
-            f"  Node/Vitest:       npx vitest run\n"
-            f"  Go:                go test ./...\n"
-            f"  Ruby/RSpec:        bundle exec rspec\n"
-            f"  Rust:              cargo test\n\n"
-            f"Respond with exactly:\n"
-            f"<task_result>\n"
-            f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
-            f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
-            f"<master_plan>full master_plan.md content</master_plan>\n"
-            f"<subplans>\n"
-            f'<phase number="1">phase1.md content</phase>\n'
-            f"</subplans>\n"
-            f"</task_result>\n"
-            f"<plan_diff><master_plan_changed>true</master_plan_changed>"
-            f"<next_task>first task name and description</next_task></plan_diff>\n"
-            f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
-            f"<files_changed></files_changed></outcome_summary>"
-        )
-
-        try:
-            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
-            response = call_model(
-                prompt, OPUS, config=router_cfg, api_key=self.config.api_key
-            )
-        except RouterError as e:
-            self.dashboard.stop()
-            raise RuntimeError(f"Failed to call Opus for init: {e}") from e
-
-        record_turn_cost(
-            self.store,
-            0,
-            OPUS,
-            response.input_tokens,
-            response.output_tokens,
-            response.cost,
-            response.cache_write_tokens,
-            response.cache_read_tokens,
-        )
-
-        self.dashboard.print(
-            f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}"
-        )
-        self.dashboard.stop()
-        self._apply_init_plan(response.text)
-        self.store.update_session(status="idle", opus_call_count=1)
 
     @staticmethod
     def scan_existing_project(
         root: Path,
         respect_gitignore: bool = True,
-        protected: list[str] = None,
+        protected: Optional[list[str]] = None,
     ) -> str:
         """
         Scan an existing project and return a context string for Opus.
@@ -621,7 +645,7 @@ class Orchestrator:
         char_budget = 8000
 
         # 1. Directory tree
-        tree_lines = _build_tree(root, gitignore_patterns, protected, respect_gitignore)
+        tree_lines = _build_tree(root, gitignore_patterns, respect_gitignore, protected)
         tree_text = "## Project Structure\n" + root.name + "/\n" + "\n".join(tree_lines)
         sections.append(tree_text)
         char_budget -= len(tree_text)
@@ -643,9 +667,9 @@ class Orchestrator:
         if char_budget > 500:
             readme = root / "README.md"
             if readme.exists():
-                lines = readme.read_text(encoding="utf-8", errors="ignore").splitlines()[
-                    :80
-                ]
+                lines = readme.read_text(
+                    encoding="utf-8", errors="ignore"
+                ).splitlines()[:80]
                 readme_text = "\n## README (first 80 lines)\n" + "\n".join(lines)
                 sections.append(readme_text)
 
@@ -917,10 +941,11 @@ def _is_gitignored(rel: Path, patterns: list[str]) -> bool:
 def _build_tree(
     root: Path,
     gitignore_patterns: list[str],
-    protected: list[str],
     respect_gitignore: bool,
+    protected: Optional[list[str]] = None,
     max_depth: int = 3,
 ) -> list[str]:
+    protected = protected or []
     lines = []
 
     def _walk(path: Path, depth: int, prefix: str) -> None:

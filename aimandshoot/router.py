@@ -1,22 +1,26 @@
 """
-router.py — Sends assembled prompts to Opus or Sonnet.
+router.py — Sends assembled prompts to Opus, Sonnet, or Gemini.
 
-Supports two providers, configured via .env or config.yaml:
+Supports providers, configured via .env or config.yaml:
 
-  PROVIDER=anthropic   → uses AnthropicVertex (default if ANTHROPIC_API_KEY set)
+  PROVIDER=anthropic   → uses Anthropic (default if ANTHROPIC_API_KEY set)
   PROVIDER=vertex      → uses AnthropicVertex with GCP project + region
+  PROVIDER=google      → uses google-genai direct (if GOOGLE_API_KEY set)
+  PROVIDER=vertex-gemini → uses google-genai via Vertex
 
 Vertex AI auth uses Google Application Default Credentials (ADC).
 Run once on your machine: gcloud auth application-default login
 No API key needed for Vertex.
 
-Models (same IDs on both providers):
+Models:
     SONNET = "claude-sonnet-4-6"
     OPUS   = "claude-opus-4-6"
+    GEMINI_3_1_PRO = "gemini-3.1-pro"
 
-Pricing per million tokens (Anthropic direct / Vertex global — same price):
+Pricing per million tokens:
     Sonnet: $3.00 input  / $15.00 output
     Opus:   $15.00 input / $75.00 output
+    Gemini 3.1 Pro: $1.50 input / $6.00 output
 
 Prompt caching (Anthropic only):
     Cache write: 25% more than normal input (one-time cost to store)
@@ -40,13 +44,14 @@ from .log import get_logger
 log = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# Model identifiers (same on both providers)
+# Model identifiers
 # ---------------------------------------------------------------------------
 
 SONNET = "claude-sonnet-4-6"
 OPUS = "claude-opus-4-6"
+GEMINI_3_1_PRO = "gemini-3.1-pro"
 
-VALID_MODELS = {SONNET, OPUS}
+VALID_MODELS = {SONNET, OPUS, GEMINI_3_1_PRO}
 
 # ---------------------------------------------------------------------------
 # Pricing (USD per million tokens)
@@ -55,6 +60,7 @@ VALID_MODELS = {SONNET, OPUS}
 _PRICING: dict[str, dict[str, float]] = {
     SONNET: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
     OPUS: {"input": 15.00, "output": 75.00, "cache_write": 18.75, "cache_read": 1.50},
+    GEMINI_3_1_PRO: {"input": 1.50, "output": 6.00},
 }
 
 # Minimum tokens for a block to be eligible for caching
@@ -86,7 +92,7 @@ class RouterResponse:
     cost: float
     retries: int
     stop_reason: str
-    provider: str  # "anthropic" | "vertex"
+    provider: str  # "anthropic" | "vertex" | "google" | "vertex-gemini" | "mock"
     cache_write_tokens: int = 0  # tokens written to cache this request
     cache_read_tokens: int = 0  # tokens read from cache this request
 
@@ -123,9 +129,6 @@ class BudgetExceededError(RouterError):
     """Raised when session cost would exceed the configured budget."""
 
 
-# _MockClient replaced by SmartMockClient in mock_runner.py
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -151,15 +154,16 @@ def call_model(
       1. Explicit `provider` argument
       2. PROVIDER env var
       3. If ANTHROPIC_API_KEY is set → "anthropic"
-      4. If VERTEX_PROJECT_ID is set → "vertex"
-      5. Raises RouterError
+      4. If GOOGLE_API_KEY is set → "google"
+      5. If VERTEX_PROJECT_ID is set → "vertex"
+      6. Raises RouterError
 
     Args:
         prompt_text:   The dynamic (uncached) portion of the prompt.
-        model:         One of SONNET or OPUS.
+        model:         One of SONNET, OPUS, or GEMINI_3_1_PRO.
         config:        Optional router configuration overrides.
         api_key:       Anthropic API key (provider=anthropic only).
-        provider:      "anthropic", "vertex", or "mock".
+        provider:      "anthropic", "vertex", "google", "vertex-gemini", or "mock".
         cached_blocks: List of stable text strings to send as cached content
                        blocks before prompt_text. Each block gets a
                        cache_control breakpoint. Anthropic only — ignored
@@ -188,90 +192,179 @@ def call_model(
         timeout=config.timeout,
     )
 
-    # Build message content — with or without cache blocks
-    effective_cached = (
-        cached_blocks if (resolved_provider == "anthropic" and cached_blocks) else None
-    )
-    messages = [
-        {"role": "user", "content": _build_content(prompt_text, effective_cached)}
-    ]
-
     last_error: Optional[Exception] = None
     retries = 0
 
-    for attempt in range(config.max_retries + 1):
+    if resolved_provider in ("google", "vertex-gemini"):
+        from google.genai import types
+
         try:
-            kwargs: dict = {
-                "model": model,
-                "max_tokens": config.max_tokens,
-                "messages": messages,
-            }
-            if config.system_prompt:
-                kwargs["system"] = config.system_prompt
-            # Enable cache headers for Anthropic provider
-            if resolved_provider == "anthropic" and effective_cached:
-                kwargs["extra_headers"] = {
-                    "anthropic-beta": "prompt-caching-2024-07-31"
+            from google.genai.errors import APIError as GenAIError  # type: ignore
+        except ImportError:
+
+            class GenAIError(Exception):  # type: ignore
+                pass
+
+        full_prompt = prompt_text
+        if cached_blocks:
+            full_prompt = "".join(cached_blocks) + prompt_text
+
+        for attempt in range(config.max_retries + 1):
+            try:
+                genai_config_kwargs = {
+                    "max_output_tokens": config.max_tokens,
+                    "temperature": config.temperature,
                 }
+                if config.system_prompt:
+                    genai_config_kwargs["system_instruction"] = config.system_prompt
 
-            response = client.messages.create(**kwargs)
-            text = _extract_text(response)
-            input_tokens = response.usage.input_tokens
-            output_tokens = response.usage.output_tokens
-            cache_write = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
-            cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
-            cost = _calculate_cost(
-                model, input_tokens, output_tokens, cache_write, cache_read
-            )
+                response = client.models.generate_content(  # type: ignore
+                    model=model,
+                    contents=full_prompt,
+                    config=types.GenerateContentConfig(**genai_config_kwargs),
+                )
 
-            return RouterResponse(
-                text=text,
-                model=model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cost=cost,
-                retries=retries,
-                stop_reason=response.stop_reason or "unknown",
-                provider=resolved_provider,
-                cache_write_tokens=cache_write,
-                cache_read_tokens=cache_read,
-            )
+                text = response.text or ""
+                input_tokens = 0
+                output_tokens = 0
+                if response.usage_metadata:
+                    input_tokens = getattr(
+                        response.usage_metadata, "prompt_token_count", 0
+                    )
+                    output_tokens = getattr(
+                        response.usage_metadata, "candidates_token_count", 0
+                    )
 
-        except anthropic.RateLimitError as e:
-            last_error = e
-            retries += 1
-            if attempt < config.max_retries:
-                _backoff(attempt, config.base_backoff, reason="rate_limit")
+                cost = _calculate_cost(model, input_tokens, output_tokens)
 
-        except anthropic.APIStatusError as e:
-            if e.status_code in _RETRYABLE_STATUS:
+                stop_reason = "unknown"
+                if response.candidates and hasattr(
+                    response.candidates[0], "finish_reason"
+                ):
+                    sr = response.candidates[0].finish_reason
+                    stop_reason = str(getattr(sr, "name", sr))
+
+                return RouterResponse(
+                    text=text,
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost=cost,
+                    retries=retries,
+                    stop_reason=stop_reason,
+                    provider=resolved_provider,
+                )
+
+            except GenAIError as e:
+                code = getattr(e, "code", None)
+                if code == 429 or code in _RETRYABLE_STATUS:
+                    last_error = e
+                    retries += 1
+                    if attempt < config.max_retries:
+                        _backoff(attempt, config.base_backoff, reason=f"status_{code}")
+                else:
+                    raise RouterError(
+                        f"Non-retryable API error {code}: {getattr(e, 'message', str(e))}"
+                    ) from e
+            except Exception as e:
                 last_error = e
                 retries += 1
                 if attempt < config.max_retries:
-                    _backoff(
-                        attempt, config.base_backoff, reason=f"status_{e.status_code}"
-                    )
-            else:
-                raise RouterError(
-                    f"Non-retryable API error {e.status_code}: {e.message}"
-                ) from e
+                    _backoff(attempt, config.base_backoff, reason="unknown_error")
 
-        except anthropic.APIConnectionError as e:
-            last_error = e
-            retries += 1
-            if attempt < config.max_retries:
-                _backoff(attempt, config.base_backoff, reason="connection_error")
+        raise RouterError(
+            f"All {config.max_retries + 1} attempts to {model} ({resolved_provider}) failed. "
+            f"Last error: {last_error}"
+        ) from last_error
 
-        except anthropic.APITimeoutError as e:
-            last_error = e
-            retries += 1
-            if attempt < config.max_retries:
-                _backoff(attempt, config.base_backoff, reason="timeout")
+    else:
+        # Build message content — with or without cache blocks
+        effective_cached = (
+            cached_blocks
+            if (resolved_provider == "anthropic" and cached_blocks)
+            else None
+        )
+        messages = [
+            {"role": "user", "content": _build_content(prompt_text, effective_cached)}
+        ]
 
-    raise RouterError(
-        f"All {config.max_retries + 1} attempts to {model} ({resolved_provider}) failed. "
-        f"Last error: {last_error}"
-    ) from last_error
+        for attempt in range(config.max_retries + 1):
+            try:
+                kwargs: dict = {
+                    "model": model,
+                    "max_tokens": config.max_tokens,
+                    "messages": messages,
+                }
+                if config.system_prompt:
+                    kwargs["system"] = config.system_prompt
+                # Enable cache headers for Anthropic provider
+                if resolved_provider == "anthropic" and effective_cached:
+                    kwargs["extra_headers"] = {
+                        "anthropic-beta": "prompt-caching-2024-07-31"
+                    }
+
+                response = client.messages.create(**kwargs)  # type: ignore
+                text = _extract_text(response)
+                input_tokens = response.usage.input_tokens  # type: ignore
+                output_tokens = response.usage.output_tokens  # type: ignore
+                cache_write = (
+                    getattr(response.usage, "cache_creation_input_tokens", 0) or 0  # type: ignore
+                )
+                cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0  # type: ignore
+                cost = _calculate_cost(
+                    model, input_tokens, output_tokens, cache_write, cache_read
+                )
+
+                return RouterResponse(
+                    text=text,
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost=cost,
+                    retries=retries,
+                    stop_reason=response.stop_reason or "unknown",  # type: ignore
+                    provider=resolved_provider,
+                    cache_write_tokens=cache_write,
+                    cache_read_tokens=cache_read,
+                )
+
+            except anthropic.RateLimitError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="rate_limit")
+
+            except anthropic.APIStatusError as e:
+                if e.status_code in _RETRYABLE_STATUS:
+                    last_error = e
+                    retries += 1
+                    if attempt < config.max_retries:
+                        _backoff(
+                            attempt,
+                            config.base_backoff,
+                            reason=f"status_{e.status_code}",
+                        )
+                else:
+                    raise RouterError(
+                        f"Non-retryable API error {e.status_code}: {e.message}"
+                    ) from e
+
+            except anthropic.APITimeoutError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="timeout")
+
+            except anthropic.APIConnectionError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="connection_error")
+
+        raise RouterError(
+            f"All {config.max_retries + 1} attempts to {model} ({resolved_provider}) failed. "
+            f"Last error: {last_error}"
+        ) from last_error
 
 
 def calculate_cost(
@@ -301,9 +394,9 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     """Determine which provider to use."""
     if explicit:
         p = explicit.lower()
-        if p not in ("anthropic", "vertex", "mock"):
+        if p not in ("anthropic", "vertex", "mock", "google", "vertex-gemini"):
             raise RouterError(
-                f"Unknown provider '{explicit}'. Use 'anthropic', 'vertex', or 'mock'."
+                f"Unknown provider '{explicit}'. Use 'anthropic', 'vertex', 'mock', 'google', or 'vertex-gemini'."
             )
         return p
 
@@ -312,18 +405,21 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     if env == "mock":
         return "mock"
 
-    if env in ("anthropic", "vertex"):
+    if env in ("anthropic", "vertex", "google", "vertex-gemini"):
         return env
 
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "anthropic"
 
+    if os.environ.get("GOOGLE_API_KEY"):
+        return "google"
+
     if os.environ.get("VERTEX_PROJECT_ID"):
         return "vertex"
 
     raise RouterError(
-        "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, "
-        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / VERTEX_PROJECT_ID."
+        "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, PROVIDER=google, PROVIDER=vertex-gemini "
+        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / GOOGLE_API_KEY / VERTEX_PROJECT_ID."
     )
 
 
@@ -334,7 +430,7 @@ def _build_client(
     vertex_region: Optional[str],
     timeout: float = 120.0,
 ):
-    """Construct the correct Anthropic client for the provider."""
+    """Construct the correct client for the provider."""
     if provider == "anthropic":
         key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not key:
@@ -353,17 +449,44 @@ def _build_client(
 
         _ps = None
         try:
+            from pathlib import Path
+
             from .plan_store import PlanStore
 
-            root = os.environ.get("MOCK_PROJECT_ROOT", ".")
+            root = Path(os.environ.get("MOCK_PROJECT_ROOT", "."))
             _ps = PlanStore(root)
         except Exception:
             pass
         return SmartMockClient(plan_store=_ps)
 
+    if provider in ("google", "vertex-gemini"):
+        try:
+            from google import genai
+        except ImportError:
+            raise RouterError(
+                "google-genai not available. Run: pip install google-genai"
+            )
+
+        if provider == "google":
+            key = api_key or os.environ.get("GOOGLE_API_KEY")
+            if not key:
+                raise RouterError(
+                    "provider=google requires GOOGLE_API_KEY in .env or passed as api_key."
+                )
+            return genai.Client(api_key=key)
+        else:
+            project = vertex_project_id or os.environ.get("VERTEX_PROJECT_ID")
+            region = vertex_region or os.environ.get("VERTEX_REGION")
+            kwargs: dict = {"vertexai": True}
+            if project:
+                kwargs["project"] = project
+            if region:
+                kwargs["location"] = region
+            return genai.Client(**kwargs)  # type: ignore
+
     # provider == "vertex"
     try:
-        from anthropic import AnthropicVertex
+        from anthropic import AnthropicVertex  # type: ignore
     except ImportError:
         raise RouterError("AnthropicVertex not available. Run: pip install anthropic")
 
