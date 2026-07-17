@@ -8,19 +8,31 @@ which blocks until the user acts in the TUI.
 Decisions:
   a  → approve
   r  → reject (shows inline text input for note, Escape to cancel)
-  e  → edit (not supported in TUI mode, auto-approves)
+  e  → edit changed files in $EDITOR (TUI suspends, resumes on exit)
   p  → pause
   o  → replan (shows inline confirmation panel)
+
+Viewers (available while a decision is pending):
+  d  → diff pager for this turn's file changes
+  t  → test output pager
+  ?  → help overlay (available any time)
+
+The menu bar doubles as the state indicator: dim "working…" with elapsed
+time while the agent runs, bright key menu (plus a terminal bell) when a
+decision is pending.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from typing import Optional
 
+from rich.markup import escape
 from textual import events
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import Input, Label, OptionList, Static
 
 _app_instance: Optional["AimandshootApp"] = None
@@ -30,11 +42,98 @@ def get_app() -> Optional["AimandshootApp"]:
     return _app_instance
 
 
+# ---------------------------------------------------------------------------
+# Menu bar renderings
+# ---------------------------------------------------------------------------
+
+MENU_WAITING = (
+    "  [bold cyan][a][/bold cyan] Approve  "
+    "[bold red][r][/bold red] Reject  "
+    "[bold yellow][d][/bold yellow] Diff  "
+    "[bold yellow][t][/bold yellow] Tests  "
+    "[bold white][e][/bold white] Edit  "
+    "[bold magenta][p][/bold magenta] Pause  "
+    "[bold blue][o][/bold blue] Replan  "
+    "[bold green][n][/bold green] Note  "
+    "[dim][?] Help[/dim]"
+)
+
+NOTE_LABEL_DEFAULT = (
+    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to cancel):"
+)
+
+HELP_MARKUP = "\n".join(
+    [
+        "[bold]Keys (when a decision is pending)[/bold]",
+        "",
+        "  [bold cyan]a[/bold cyan]  approve this turn",
+        "  [bold red]r[/bold red]  reject — asks for a note explaining why",
+        "  [bold yellow]d[/bold yellow]  view this turn's file diffs",
+        "  [bold yellow]t[/bold yellow]  view test output",
+        "  [bold white]e[/bold white]  open changed files in $EDITOR (TUI suspends)",
+        "  [bold magenta]p[/bold magenta]  pause the session",
+        "  [bold blue]o[/bold blue]  force an Opus replan (asks to confirm)",
+        "  [bold green]n[/bold green]  focus the steering-note field",
+        "",
+        "[bold]Steering-note field[/bold]",
+        "",
+        "  Plain text — saved as a note injected into the next prompt.",
+        "  Enter saves · Escape cancels editing (a saved note is kept).",
+        "  Submit an empty note to clear a saved one.",
+        "",
+        "[bold]Slash commands (typed in the note field)[/bold]",
+        "",
+        "  [cyan]/do <task>[/cyan]     inject a specific task for the next turn",
+        "  [cyan]/plan <note>[/cyan]   send a planning note to Opus",
+        "  [cyan]/skip[/cyan]          skip the current task",
+        "  [cyan]/rollback[/cyan]      roll back the last turn (asks to confirm)",
+        "  [cyan]/pause[/cyan]         pause the session",
+        "  [cyan]/help[/cyan]          list commands inline",
+        "",
+        "[dim]Escape or q closes this overlay.[/dim]",
+    ]
+)
+
+
+# ---------------------------------------------------------------------------
+# Modal pager — used for diffs, test output, and help
+# ---------------------------------------------------------------------------
+
+
+class PagerScreen(ModalScreen):
+    """Scrollable full-screen overlay. Escape or q dismisses it."""
+
+    def __init__(self, title: str, body_markup: str) -> None:
+        super().__init__()
+        self._title = title
+        self._body_markup = body_markup
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="pager-box"):
+            yield Static(f"  [bold]{self._title}[/bold]", id="pager-title", markup=True)
+            with VerticalScroll(id="pager-scroll"):
+                yield Static(self._body_markup, id="pager-body", markup=True)
+            yield Static(
+                "  [dim]↑/↓ PgUp/PgDn scroll  ·  Escape/q close[/dim]",
+                id="pager-hint",
+                markup=True,
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#pager-scroll", VerticalScroll).focus()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("escape", "q"):
+            self.dismiss()
+            event.stop()
+
+
 class AimandshootApp(App):
     CSS = """
     Screen {
         background: #0d0d0d;
         layout: vertical;
+        layers: base overlay;
     }
 
     #top-row {
@@ -94,11 +193,6 @@ class AimandshootApp(App):
         padding: 0 0;
     }
 
-    #note-input {
-        height: 3;
-        border: round #2dc653;
-    }
-
     #command-palette {
         display: none;
         height: 10;
@@ -111,10 +205,6 @@ class AimandshootApp(App):
         dock: bottom;
     }
 
-    Screen {
-        layers: base overlay;
-    }
-
     #confirm-row {
         height: 6;
         background: #1a1500;
@@ -122,7 +212,6 @@ class AimandshootApp(App):
         padding: 0 2;
         display: none;
     }
-
 
     #confirm-label {
         height: 2;
@@ -154,9 +243,41 @@ class AimandshootApp(App):
         height: 3;
         border: round #2dc653;
     }
+
+    PagerScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.6);
+    }
+
+    #pager-box {
+        width: 90%;
+        height: 90%;
+        background: #101010;
+        border: round #3a86ff;
+    }
+
+    #pager-title {
+        height: 1;
+        background: #16213e;
+        color: #e0e0e0;
+    }
+
+    #pager-scroll {
+        height: 1fr;
+        padding: 0 1;
+    }
+
+    #pager-hint {
+        height: 1;
+        color: #aaaaaa;
+    }
     """
 
     BINDINGS = []
+    # Never auto-focus the first focusable widget: it is the *hidden* reject
+    # input, which would silently swallow menu keystrokes until the first
+    # _show_menu_state() clears focus. Inputs are focused explicitly (n / r).
+    AUTO_FOCUS = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -164,6 +285,9 @@ class AimandshootApp(App):
         self._decision: Optional[str] = None
         self._event = threading.Event()
         self._plan_store = None  # injected by orchestrator via set_store()
+        self._turn_summary = None  # injected by approvals via set_turn_data()
+        self._busy_op: str = "starting"
+        self._busy_since: float = time.monotonic()
         self._commands = [
             ("/do ", "Execute mode — inject as next task"),
             ("/plan ", "Discuss mode — sends to Opus"),
@@ -183,15 +307,7 @@ class AimandshootApp(App):
         yield Static(
             "  [dim]Waiting for first turn...[/dim]", id="summary-panel", markup=True
         )
-        yield Static(
-            "  [bold cyan][a][/bold cyan] Approve  "
-            "[bold red][r][/bold red] Reject  "
-            "[bold magenta][p][/bold magenta] Pause  "
-            "[bold blue][o][/bold blue] Replan  "
-            "[bold green][n][/bold green] Note",
-            id="menu-bar",
-            markup=True,
-        )
+        yield Static(MENU_WAITING, id="menu-bar", markup=True)
         # Reject input row (hidden by default)
         with Vertical(id="action-row"):
             yield Label(
@@ -203,11 +319,7 @@ class AimandshootApp(App):
             )
         # Human note row (always visible at bottom)
         with Vertical(id="note-row"):
-            yield Label(
-                "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):",
-                id="note-label",
-                markup=True,
-            )
+            yield Label(NOTE_LABEL_DEFAULT, id="note-label", markup=True)
             yield Input(
                 placeholder="e.g. Don't use SQLAlchemy, use raw psycopg2",
                 id="note-input",
@@ -232,6 +344,9 @@ class AimandshootApp(App):
         global _app_instance
         _app_instance = self
         self.screen.set_focus(None)
+        # 1s heartbeat keeps the busy indicator's elapsed time ticking.
+        self.set_interval(1.0, self._refresh_menu)
+        self._refresh_menu()
 
     # ------------------------------------------------------------------
     # Store injection
@@ -285,6 +400,41 @@ class AimandshootApp(App):
             lambda: self.query_one("#summary-panel", Static).update(markup)
         )
 
+    def set_turn_data(self, summary) -> None:
+        """Store the full TurnSummary so viewers (d/t) can render it."""
+        self._turn_summary = summary
+
+    def set_busy(self, operation: str) -> None:
+        """Update the busy indicator. Safe to call from the orchestrator thread."""
+        try:
+            self.call_from_thread(self._apply_busy, operation)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Menu bar as state indicator
+    # ------------------------------------------------------------------
+
+    def _apply_busy(self, operation: str) -> None:
+        if operation != self._busy_op:
+            self._busy_op = operation
+            self._busy_since = time.monotonic()
+        self._refresh_menu()
+
+    def _refresh_menu(self) -> None:
+        try:
+            bar = self.query_one("#menu-bar", Static)
+        except Exception:
+            return
+        if self._waiting:
+            bar.update(MENU_WAITING)
+        else:
+            elapsed = int(time.monotonic() - self._busy_since)
+            bar.update(
+                f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]  ·  "
+                f"[bold green][n][/bold green] Note  [dim][?] Help[/dim]"
+            )
+
     # ------------------------------------------------------------------
     # Approval flow — called from orchestrator thread
     # ------------------------------------------------------------------
@@ -292,7 +442,8 @@ class AimandshootApp(App):
     def wait_for_decision(self) -> str:
         """
         Block orchestrator thread until user makes a decision.
-        Returns: 'a', 'e', 'p', 's', 'reject:<note>', 'replan_confirmed', 'replan_cancelled'
+        Returns: 'a', 'e', 'p', 'reject:<note>', 'o' (confirmed replan),
+        or 'rollback_confirmed'.
         """
         self._decision = None
         self._event.clear()
@@ -306,11 +457,15 @@ class AimandshootApp(App):
     # ------------------------------------------------------------------
 
     def _show_menu_state(self) -> None:
-        """Normal menu — waiting for a/r/e/p/o/s."""
+        """Normal menu — waiting for a/r/d/t/e/p/o."""
         self.query_one("#menu-bar").display = True
         self.query_one("#action-row").display = False
         self.query_one("#confirm-row").display = False
         self.screen.set_focus(None)
+        self._refresh_menu()
+        if self._waiting:
+            # The human is likely tabbed away — ring once when their input is needed.
+            self.bell()
 
     def _show_reject_state(self) -> None:
         """Show rejection note input."""
@@ -326,6 +481,32 @@ class AimandshootApp(App):
         self.query_one("#action-row").display = False
         self.query_one("#confirm-row").display = True
         self.screen.set_focus(None)
+
+    # ------------------------------------------------------------------
+    # Viewers (modal pagers)
+    # ------------------------------------------------------------------
+
+    def _open_help(self) -> None:
+        self.push_screen(PagerScreen("Help — keys & commands", HELP_MARKUP))
+
+    def _open_diffs(self) -> None:
+        summary = self._turn_summary
+        if not summary or not getattr(summary, "file_diffs", None):
+            body = "  [dim]No file changes this turn.[/dim]"
+        else:
+            body = _render_diffs_markup(summary.file_diffs)
+        self.push_screen(PagerScreen("File changes this turn", body))
+
+    def _open_tests(self) -> None:
+        summary = self._turn_summary
+        result = getattr(summary, "test_result", None) if summary else None
+        if not result:
+            body = "  [dim]No test run this turn.[/dim]"
+        else:
+            passed = getattr(summary, "tests_passed", None)
+            icon = "[green]✓ passed[/green]" if passed else "[red]✗ failed[/red]"
+            body = f"  {icon}\n\n{escape(result)}"
+        self.push_screen(PagerScreen("Test output", body))
 
     # ------------------------------------------------------------------
     # Key handling
@@ -350,7 +531,26 @@ class AimandshootApp(App):
         else:
             palette.display = False
 
+    def _input_focused(self) -> bool:
+        return (
+            self.query_one("#note-input", Input).has_focus
+            or self.query_one("#action-input", Input).has_focus
+        )
+
     def on_key(self, event: events.Key) -> None:
+        # Modal pagers own their keys entirely.
+        if isinstance(self.screen, PagerScreen):
+            return
+
+        # Help is available any time — even while the agent is working —
+        # unless the user is typing in an input field.
+        if (event.key == "question_mark" or event.character == "?") and (
+            not self._input_focused()
+        ):
+            self._open_help()
+            event.stop()
+            return
+
         if not self._waiting:
             return
 
@@ -408,23 +608,18 @@ class AimandshootApp(App):
                 event.stop()
             return
 
-        # ── In note-input state — Escape defocuses and clears ──
+        # ── In note-input state — Escape cancels editing (saved note is kept) ──
         note_input = self.query_one("#note-input", Input)
         if note_input.has_focus:
             if event.key == "escape":
-                store = self._get_store()
-                if store:
-                    store.clear_human_note()
                 note_input.clear()
-                self.query_one("#note-label", Label).update(
-                    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):"
-                )
+                self.query_one("#note-label", Label).update(NOTE_LABEL_DEFAULT)
                 self.screen.set_focus(None)
                 event.stop()
             return
 
         # ── Normal menu state ──
-        if event.key in ("a", "p"):
+        if event.key in ("a", "e", "p"):
             self._waiting = False
             self._decision = event.key
             self._event.set()
@@ -432,6 +627,14 @@ class AimandshootApp(App):
 
         elif event.key == "r":
             self._show_reject_state()
+            event.stop()
+
+        elif event.key == "d":
+            self._open_diffs()
+            event.stop()
+
+        elif event.key == "t":
+            self._open_tests()
             event.stop()
 
         elif event.key == "o":
@@ -468,9 +671,7 @@ class AimandshootApp(App):
                 )
             else:
                 store.clear_human_note()
-                self.query_one("#note-label", Label).update(
-                    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to clear):"
-                )
+                self.query_one("#note-label", Label).update(NOTE_LABEL_DEFAULT)
             self.screen.set_focus(None)
 
     def _handle_slash_command(self, note: str, store) -> None:
@@ -547,3 +748,41 @@ class AimandshootApp(App):
 
     def quit_app(self) -> None:
         self.call_from_thread(self.exit)
+
+
+# ---------------------------------------------------------------------------
+# Diff rendering
+# ---------------------------------------------------------------------------
+
+
+def _render_diffs_markup(file_diffs: list) -> str:
+    """Colorize unified diffs as Rich markup for the pager."""
+    # Lazy import to avoid a module-level cycle (approvals imports tui).
+    from .approvals import unified_diff_text
+
+    parts: list = []
+    for d in file_diffs:
+        if d.is_new:
+            badge = "[green]new file[/green]"
+        elif d.is_deleted:
+            badge = "[red]deleted[/red]"
+        else:
+            badge = "[yellow]modified[/yellow]"
+        parts.append(f"[bold cyan]▌ {escape(d.path)}[/bold cyan]  {badge}")
+        diff_text = unified_diff_text(d)
+        if not diff_text:
+            parts.append("  [dim](no textual change)[/dim]")
+        for line in diff_text.splitlines():
+            esc = escape(line)
+            if line.startswith("+++") or line.startswith("---"):
+                parts.append(f"[dim]{esc}[/dim]")
+            elif line.startswith("@@"):
+                parts.append(f"[cyan]{esc}[/cyan]")
+            elif line.startswith("+"):
+                parts.append(f"[green]{esc}[/green]")
+            elif line.startswith("-"):
+                parts.append(f"[red]{esc}[/red]")
+            else:
+                parts.append(esc)
+        parts.append("")
+    return "\n".join(parts)

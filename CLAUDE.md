@@ -178,7 +178,7 @@ project-root/
 4. `parse_response()` extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>`
 5. `_apply_file_changes()` regex-extracts `<write_file>` / `<str_replace>` from task_result, applies via tools
 6. `run_tests()` runs the target project's test suite if files were written
-7. `request_approval()` blocks on TUI decision (approve / reject / pause / replan)
+7. `request_approval()` blocks on TUI decision (approve / reject / edit / pause / replan; `d`/`t` open diff and test-output pagers)
 8. `_finalise_turn()` writes plan updates, outcome, resets retries
 
 ## Key Design Decisions
@@ -240,7 +240,6 @@ Historical milestones and the full fixed-issue ledger live in **`AGENTS.md`**; t
 tasks lives at the bottom of **`AI_LOG.md`**. Current standing limitations:
 
 - `workers.py` is infrastructure only — never imported by the orchestrator.
-- TUI `edit` (`e`) decision falls through to `PAUSE`; `EDITOR` integration works only in the plain-terminal fallback.
 - `_is_gitignored()` uses `fnmatch`, not `pathspec` — no negation / directory-only / nested-gitignore support.
 - Windows unsupported (`termios` in the plain-terminal key reader).
 - Vertex/Gemini prompt caching not enabled (`_build_content()` skips cache blocks for non-Anthropic).

@@ -133,6 +133,12 @@ class Dashboard:
         rem_color = (
             "green" if budget_pct < 70 else "yellow" if budget_pct < 90 else "red"
         )
+        # 10-slot budget bar — filled portion = share of budget spent.
+        filled = min(10, int(budget_pct / 10))
+        bar = (
+            f"[{rem_color}]{'█' * filled}[/{rem_color}]"
+            f"[dim]{'░' * (10 - filled)}[/dim]"
+        )
         markup = (
             f"  [dim]Status[/dim]     [{sc}]{s.status}[/{sc}]\n"
             f"  [dim]Turn[/dim]       {s.turn}\n"
@@ -142,12 +148,14 @@ class Dashboard:
             f"  [dim]Output tok[/dim] {s.output_tokens:,}\n"
             f"  [dim]Turn cost[/dim]  ${s.turn_cost:.4f}\n\n"
             f"  [dim]Session[/dim]    [bold]${s.session_cost:.4f}[/bold]\n"
-            f"  [dim]Budget[/dim]     ${s.budget_limit:.2f}\n"
+            f"  [dim]Budget[/dim]     {bar} ${s.budget_limit:.2f}\n"
             f"  [dim]Remaining[/dim]  [{rem_color}]${remaining:.4f}[/{rem_color}]\n\n"
             f"  [dim]Opus calls[/dim] {s.opus_call_count}\n"
             f"  [dim]Retries[/dim]    {s.retry_count}"
         )
         app.set_status(markup)
+        # Keep the menu bar's busy indicator in sync with the operation.
+        app.set_busy(s.operation)
 
     def _push_plan(self):
         from .tui import get_app
@@ -177,6 +185,14 @@ class Dashboard:
             pdone = sum(1 for t in tasks if t.get("status") == "complete")
             ptot = len(tasks)
             ppct = int(pdone / ptot * 100) if ptot else 0
+            # Collapse fully completed, non-active phases to one line so the
+            # active phase stays visible without scrolling.
+            if ptot and pdone == ptot and num != s.active_phase:
+                lines.append(
+                    f"  [dim]Phase {num}: {title}  [green]✓[/green] ({pdone}/{ptot})[/dim]"
+                )
+                lines.append("")
+                continue
             ph_style = "bold cyan" if num == s.active_phase else "bold white"
             lines.append(
                 f"  [{ph_style}]Phase {num}: {title}  ({pdone}/{ptot}  {ppct}%)[/{ph_style}]"

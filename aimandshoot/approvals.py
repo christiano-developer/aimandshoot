@@ -78,11 +78,15 @@ def request_approval(
     ):
         app = get_app()
         if app:
+            app.set_turn_data(summary)
             _push_summary(app, summary, auto=True)
         return ApprovalResult(decision=Decision.APPROVE)
 
     app = get_app()
     if app:
+        # Give the TUI the full summary so the d/t viewers can render
+        # diffs and test output while the decision is pending.
+        app.set_turn_data(summary)
         _push_summary(app, summary)
         raw = app.wait_for_decision()
         return _parse_decision(raw, summary.file_diffs)
@@ -168,6 +172,7 @@ def _push_summary(app, summary: TurnSummary, auto: bool = False) -> None:
 
 _KEY_MAP = {
     "a": Decision.APPROVE,
+    "e": Decision.EDIT,
     "p": Decision.PAUSE,
     "o": Decision.REPLAN,
 }
@@ -194,9 +199,29 @@ def _parse_decision(raw: str, file_diffs: list) -> ApprovalResult:
     return ApprovalResult(decision=decision)
 
 
+def _run_editor(editor: str, tmp_path: str) -> None:
+    """Open the editor on tmp_path. Under the TUI, suspend it first so the
+    editor gets the real terminal; resume when the editor exits.
+
+    Called on the orchestrator thread; the suspend variant hops onto the
+    TUI thread (call_from_thread blocks until the editor closes)."""
+    from .tui import get_app
+
+    app = get_app()
+    if app:
+        def _edit_suspended() -> None:
+            with app.suspend():
+                subprocess.run([editor, tmp_path], check=True)
+
+        app.call_from_thread(_edit_suspended)
+    else:
+        subprocess.run([editor, tmp_path], check=True)
+
+
 def _handle_edit(diffs: list) -> ApprovalResult:
     editor = os.environ.get("EDITOR") or os.environ.get("VISUAL")
     if not editor:
+        # No editor configured — approve unchanged (documented behaviour).
         return ApprovalResult(decision=Decision.APPROVE)
 
     edited_files: dict = {}
@@ -212,7 +237,7 @@ def _handle_edit(diffs: list) -> ApprovalResult:
             tmp.write(diff.after)
             tmp_path = tmp.name
         try:
-            subprocess.run([editor, tmp_path], check=True)
+            _run_editor(editor, tmp_path)
             edited = Path(tmp_path).read_text(encoding="utf-8")
             if edited != diff.after:
                 edited_files[diff.path] = edited
@@ -244,13 +269,15 @@ def _plain_approval(summary: TurnSummary) -> ApprovalResult:
         print(f"  Next: {summary.next_task}")
     print()
 
-    valid = {"a", "r", "e", "p", "o", "s"}
+    valid = {"a", "r", "e", "p", "o"}
     while True:
-        print("  [a] Approve  [r] Reject  [p] Pause  [o] Replan  [s] Sandbox")
+        print("  [a] Approve  [r] Reject  [e] Edit  [p] Pause  [o] Replan")
         key = read_single_key("> ")
         if key == "r":
             note = input("  Rejection note: ").strip()
             return ApprovalResult(decision=Decision.REJECT, reject_note=note or None)
         if key in valid:
             break
+    if key == "e":
+        return _handle_edit(summary.file_diffs)
     return ApprovalResult(decision=_KEY_MAP.get(key, Decision.PAUSE))

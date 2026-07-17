@@ -8,7 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- TUI diff viewer (`d`), test-output viewer (`t`), and help overlay (`?`) — scrollable modal pagers
+  available while an approval decision is pending; help works any time.
+- `e` (edit) decision now works in the TUI: suspends the interface and opens changed files in `$EDITOR`.
+- Busy-state menu bar: dim "working — <operation> (Ns elapsed)" while the agent runs, bright key menu
+  plus a terminal bell when a decision is pending.
+- Headless TUI test suite (Textual pilot, no new test dependencies).
 - MIT license, contribution guide, CI workflow, and full package metadata (open-source readiness pass).
+
+### Changed
+- Plan panel collapses fully completed phases to one line; budget shown as a progress bar.
+- `Escape` on the steering-note field now cancels editing without clearing a previously saved note.
+
+### Fixed
+- Hidden reject input no longer captures keystrokes at startup (`AUTO_FOCUS` disabled).
+- Plain-terminal approval menu no longer advertises the removed `[s]` Sandbox option.
 
 ### Changed
 - pipx (or `uv tool`) documented as the recommended install path for end users; plain `pip` relegated
