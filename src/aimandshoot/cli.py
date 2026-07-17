@@ -32,6 +32,7 @@ from .state.audit import (
 from .ui.dashboard import parse_plan_for_dashboard
 from .log import get_logger, setup_logging
 from .engine.orchestrator import Orchestrator, OrchestratorConfig
+from .providers.router import GEMINI_3_1_PRO, GEMINI_3_5_FLASH, OPUS, SONNET
 from .state.plan_store import PlanStore
 from .state.snapshots import RollbackError, rollback_last, rollback_to
 
@@ -74,6 +75,26 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         except Exception:
             pass
     raw.update({k: v for k, v in overrides.items() if v is not None})
+
+    # Model selection — architect plans, builder executes. Explicit config
+    # values win; defaults are provider-aware because a session routes ALL
+    # calls through one provider (Gemini can't serve Claude model IDs).
+    provider_env = (os.environ.get("PROVIDER") or "").lower()
+    gemini_provider = provider_env in ("google", "vertex-gemini") or (
+        not provider_env
+        and not os.environ.get("ANTHROPIC_API_KEY")
+        and bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    )
+    architect_model = raw.get("architect_model") or OPUS
+    builder_model = raw.get("builder_model") or SONNET
+    if gemini_provider:
+        # Coerce the Claude defaults (incl. from the bundled config.yaml) to
+        # the Gemini pair; anything else was set deliberately — leave it.
+        if architect_model == OPUS:
+            architect_model = GEMINI_3_1_PRO
+        if builder_model == SONNET:
+            builder_model = GEMINI_3_5_FLASH
+
     return OrchestratorConfig(
         root=root,
         api_key=raw.get("api_key") or os.environ.get("ANTHROPIC_API_KEY"),
@@ -89,6 +110,8 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         max_retries=int(raw.get("max_retries", 3)),
         max_output_tokens=int(raw.get("max_output_tokens", 4096)),
         dashboard_enabled=raw.get("dashboard_enabled", True),
+        architect_model=architect_model,
+        builder_model=builder_model,
     )
 
 
@@ -266,7 +289,7 @@ def cmd_configure(args, root: Path) -> None:
 
     provider = questionary.select(
         "  Provider?",
-        choices=["anthropic", "vertex", "mock"],
+        choices=["anthropic", "vertex", "google", "mock"],
         default="anthropic",
     ).ask()
     if provider is None:
@@ -280,6 +303,20 @@ def cmd_configure(args, root: Path) -> None:
             print("  No key entered. Cancelled.")
             return
         env_lines.append(f"ANTHROPIC_API_KEY={key}")
+
+    elif provider == "google":
+        print('  Gemini via google-genai — requires: pip install "aimandshoot[gemini]"')
+        print("  Get a key at: https://aistudio.google.com/apikey\n")
+        key = questionary.password("  Gemini API key:").ask()
+        if not key:
+            print("  No key entered. Cancelled.")
+            return
+        env_lines.append(f"GEMINI_API_KEY={key}")
+        print(
+            "  Models default to gemini-3.1-pro-preview (architect) / "
+            "gemini-3.5-flash (builder);\n"
+            "  override with architect_model / builder_model in config.yaml."
+        )
 
     elif provider == "vertex":
         import subprocess
@@ -433,14 +470,17 @@ def cmd_wizard(root: Path) -> None:
 
     # ── Inline configure if no credentials found ────────────────────────
     _load_credentials()
-    _needs_configure = not os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get(
-        "VERTEX_PROJECT_ID"
+    _needs_configure = (
+        not os.environ.get("ANTHROPIC_API_KEY")
+        and not os.environ.get("VERTEX_PROJECT_ID")
+        and not os.environ.get("GEMINI_API_KEY")
+        and not os.environ.get("GOOGLE_API_KEY")
     )
     if _needs_configure:
         print("  No credentials found.\n")
         provider = questionary.select(
             "  Provider?",
-            choices=["anthropic", "vertex", "mock"],
+            choices=["anthropic", "vertex", "google", "mock"],
             default="anthropic",
         ).ask()
         if provider is None:
@@ -458,6 +498,18 @@ def cmd_wizard(root: Path) -> None:
                 return
             env_lines.append(f"ANTHROPIC_API_KEY={key}")
             os.environ["ANTHROPIC_API_KEY"] = key
+
+        elif provider == "google":
+            print(
+                '  Gemini via google-genai — requires: pip install "aimandshoot[gemini]"'
+            )
+            print("  Get a key at: https://aistudio.google.com/apikey\n")
+            key = questionary.password("  Gemini API key:").ask()
+            if not key:
+                print("  No key entered. Exiting.")
+                return
+            env_lines.append(f"GEMINI_API_KEY={key}")
+            os.environ["GEMINI_API_KEY"] = key
 
         elif provider == "vertex":
             import subprocess

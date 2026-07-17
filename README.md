@@ -69,6 +69,10 @@ PROVIDER=vertex
 VERTEX_PROJECT_ID=your-gcp-project-id
 VERTEX_REGION=us-east5
 
+# Google Gemini direct (requires the [gemini] extra)
+PROVIDER=google
+GEMINI_API_KEY=...
+
 # Mock mode (for development/testing)
 PROVIDER=mock
 MOCK_MODE=realistic

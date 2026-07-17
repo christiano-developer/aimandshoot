@@ -5,7 +5,7 @@ Supports providers, configured via .env or config.yaml:
 
   PROVIDER=anthropic   → uses Anthropic (default if ANTHROPIC_API_KEY set)
   PROVIDER=vertex      → uses AnthropicVertex with GCP project + region
-  PROVIDER=google      → uses google-genai direct (if GOOGLE_API_KEY set)
+  PROVIDER=google      → uses google-genai direct (GEMINI_API_KEY, or GOOGLE_API_KEY)
   PROVIDER=vertex-gemini → uses google-genai via Vertex
 
 Vertex AI auth uses Google Application Default Credentials (ADC).
@@ -15,19 +15,30 @@ No API key needed for Vertex.
 Models:
     SONNET = "claude-sonnet-4-6"
     OPUS   = "claude-opus-4-6"
-    GEMINI_3_1_PRO = "gemini-3.1-pro"
+    GEMINI_3_5_FLASH = "gemini-3.5-flash"
+    GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
 
-Pricing per million tokens:
+Pricing per million tokens (Gemini rates per ai.google.dev docs, 2026-07):
     Sonnet: $3.00 input  / $15.00 output
     Opus:   $15.00 input / $75.00 output
-    Gemini 3.1 Pro: $1.50 input / $6.00 output
+    Gemini 3.5 Flash: $1.50 input / $9.00 output / $0.15 cached read
+    Gemini 3.1 Pro Preview: $2.00 input / $12.00 output / $0.20 cached read
+        (≤200k-token prompts; aimandshoot prompts are ~6k so the higher
+         >200k tier never applies)
 
-Prompt caching (Anthropic only):
-    Cache write: 25% more than normal input (one-time cost to store)
-    Cache read:  90% less than normal input (paid on each cache hit)
-    Minimum cacheable block: 1024 tokens
-    Cache TTL: 5 minutes, reset on each hit
-    Max cache breakpoints: 4 per request
+Prompt caching:
+    Anthropic — explicit cache_control blocks:
+        Cache write: 25% more than normal input (one-time cost to store)
+        Cache read:  90% less than normal input (paid on each cache hit)
+        Minimum cacheable block: 1024 tokens
+        Cache TTL: 5 minutes, reset on each hit
+        Max cache breakpoints: 4 per request
+    Gemini — implicit caching, on by default for 2.5+ models:
+        No API surface to manage; hits require a byte-identical prompt
+        PREFIX of ≥4,096 tokens, which is why cached_blocks are joined
+        stable-first ahead of the dynamic text. Hits are reported in
+        usage_metadata.cached_content_token_count and billed at the
+        cached-read rate.
 """
 
 from __future__ import annotations
@@ -49,9 +60,12 @@ log = get_logger(__name__)
 
 SONNET = "claude-sonnet-4-6"
 OPUS = "claude-opus-4-6"
-GEMINI_3_1_PRO = "gemini-3.1-pro"
+# Docs (2026-07): gemini-3.5-flash is the recommended agentic/coding model;
+# 3.1 Pro has no stable alias yet — the served ID is the -preview one.
+GEMINI_3_5_FLASH = "gemini-3.5-flash"
+GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
 
-VALID_MODELS = {SONNET, OPUS, GEMINI_3_1_PRO}
+VALID_MODELS = {SONNET, OPUS, GEMINI_3_5_FLASH, GEMINI_3_1_PRO}
 
 # ---------------------------------------------------------------------------
 # Pricing (USD per million tokens)
@@ -60,7 +74,10 @@ VALID_MODELS = {SONNET, OPUS, GEMINI_3_1_PRO}
 _PRICING: dict[str, dict[str, float]] = {
     SONNET: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
     OPUS: {"input": 15.00, "output": 75.00, "cache_write": 18.75, "cache_read": 1.50},
-    GEMINI_3_1_PRO: {"input": 1.50, "output": 6.00},
+    # Gemini implicit caching has no write premium — only a discounted read
+    # rate for cached prefix tokens. ≤200k-token tier for 3.1 Pro Preview.
+    GEMINI_3_5_FLASH: {"input": 1.50, "output": 9.00, "cache_read": 0.15},
+    GEMINI_3_1_PRO: {"input": 2.00, "output": 12.00, "cache_read": 0.20},
 }
 
 # Minimum tokens for a block to be eligible for caching
@@ -160,7 +177,7 @@ def call_model(
 
     Args:
         prompt_text:   The dynamic (uncached) portion of the prompt.
-        model:         One of SONNET, OPUS, or GEMINI_3_1_PRO.
+        model:         One of SONNET, OPUS, GEMINI_3_5_FLASH, or GEMINI_3_1_PRO.
         config:        Optional router configuration overrides.
         api_key:       Anthropic API key (provider=anthropic only).
         provider:      "anthropic", "vertex", "google", "vertex-gemini", or "mock".
@@ -227,15 +244,32 @@ def call_model(
                 text = response.text or ""
                 input_tokens = 0
                 output_tokens = 0
+                cached_tokens = 0
                 if response.usage_metadata:
-                    input_tokens = getattr(
-                        response.usage_metadata, "prompt_token_count", 0
+                    input_tokens = (
+                        getattr(response.usage_metadata, "prompt_token_count", 0) or 0
                     )
-                    output_tokens = getattr(
-                        response.usage_metadata, "candidates_token_count", 0
+                    output_tokens = (
+                        getattr(response.usage_metadata, "candidates_token_count", 0)
+                        or 0
                     )
+                    # Implicit-cache hits (byte-identical stable prefix ≥4,096
+                    # tokens). prompt_token_count INCLUDES cached tokens, so
+                    # split them out to bill at the cached-read rate.
+                    cached_tokens = (
+                        getattr(
+                            response.usage_metadata, "cached_content_token_count", 0
+                        )
+                        or 0
+                    )
+                    input_tokens = max(0, input_tokens - cached_tokens)
 
-                cost = _calculate_cost(model, input_tokens, output_tokens)
+                cost = _calculate_cost(
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens=cached_tokens,
+                )
 
                 stop_reason = "unknown"
                 if response.candidates and hasattr(
@@ -253,6 +287,7 @@ def call_model(
                     retries=retries,
                     stop_reason=stop_reason,
                     provider=resolved_provider,
+                    cache_read_tokens=cached_tokens,
                 )
 
             except GenAIError as e:
@@ -411,7 +446,8 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "anthropic"
 
-    if os.environ.get("GOOGLE_API_KEY"):
+    # GEMINI_API_KEY is the docs-standard variable; GOOGLE_API_KEY kept for back-compat.
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
         return "google"
 
     if os.environ.get("VERTEX_PROJECT_ID"):
@@ -419,7 +455,7 @@ def _resolve_provider(explicit: Optional[str]) -> str:
 
     raise RouterError(
         "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, PROVIDER=google, PROVIDER=vertex-gemini "
-        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / GOOGLE_API_KEY / VERTEX_PROJECT_ID."
+        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / GEMINI_API_KEY / VERTEX_PROJECT_ID."
     )
 
 
@@ -464,14 +500,19 @@ def _build_client(
             from google import genai
         except ImportError:
             raise RouterError(
-                "google-genai not available. Run: pip install google-genai"
+                'google-genai not available. Run: pip install "aimandshoot[gemini]"'
             )
 
         if provider == "google":
-            key = api_key or os.environ.get("GOOGLE_API_KEY")
+            key = (
+                api_key
+                or os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+            )
             if not key:
                 raise RouterError(
-                    "provider=google requires GOOGLE_API_KEY in .env or passed as api_key."
+                    "provider=google requires GEMINI_API_KEY (or GOOGLE_API_KEY) "
+                    "in .env or passed as api_key."
                 )
             return genai.Client(api_key=key)
         else:

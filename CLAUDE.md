@@ -193,8 +193,9 @@ project-root/
 - **XML response contract**: the model must produce exactly 3 XML sections — `parser.py` enforces this.
 - **str_replace exact-once**: the target string must appear exactly once, preventing ambiguous edits.
 - **Retry → Opus escalation**: after `max_retries` failures, auto-escalate to Opus for replanning.
-- **Model strategy** (`config.yaml: model_strategy`): `dual` (Opus plans + Sonnet executes) or `single`
-  (one model does both — the only mode for Gemini).
+- **Model roles** (`config.yaml: architect_model` / `builder_model`): the architect plans, the builder
+  executes. Defaults are provider-aware (Anthropic → Opus/Sonnet; Gemini → 3.1 Pro Preview/3.5 Flash);
+  set both to the same model for single-model operation.
 
 ## Configuration Hierarchy (later overrides earlier)
 
@@ -210,7 +211,7 @@ project-root/
 |---|---|---|
 | `anthropic` | `ANTHROPIC_API_KEY` | Direct Anthropic API |
 | `vertex` | Google ADC (`gcloud auth application-default login`) | `VERTEX_PROJECT_ID`, `VERTEX_REGION` |
-| `google` / `vertex-gemini` | `GOOGLE_API_KEY` (or ADC) | Gemini, single-model strategy only |
+| `google` / `vertex-gemini` | `GEMINI_API_KEY` (preferred) or `GOOGLE_API_KEY`; ADC for vertex-gemini | Gemini via `[gemini]` extra; defaults: 3.1 Pro Preview architect / 3.5 Flash builder |
 | `mock` | None | `MOCK_MODE=realistic\|dumb`, `MOCK_PROJECT_ROOT` |
 
 ## Safety Invariants (do not regress these)

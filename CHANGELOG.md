@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Full Gemini API support (per ai.google.dev docs, 2026-07): `gemini-3.5-flash` +
+  `gemini-3.1-pro-preview` with corrected pricing, `GEMINI_API_KEY` auth (GOOGLE_API_KEY still
+  accepted), implicit-cache hit accounting (`cached_content_token_count` billed at the cached-read
+  rate), a `[gemini]` install extra, wizard provider flow, and provider-aware `architect_model` /
+  `builder_model` defaults — the previously dead config keys are now wired through the orchestrator,
+  enabling dual-model Gemini (3.1 Pro Preview plans / 3.5 Flash builds).
 - TUI diff viewer (`d`), test-output viewer (`t`), and help overlay (`?`) — scrollable modal pagers
   available while an approval decision is pending; help works any time.
 - `e` (edit) decision now works in the TUI: suspends the interface and opens changed files in `$EDITOR`.

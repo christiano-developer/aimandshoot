@@ -230,6 +230,12 @@ def assemble_prompt(
         truncated.append("human_note")
 
     # ── Build cache split ──────────────────────────────────────────────
+    # ⚠ Ordering is load-bearing for BOTH providers' caching:
+    #   Anthropic — each block below gets an explicit cache_control breakpoint.
+    #   Gemini    — implicit caching only hits on a byte-identical PROMPT
+    #               PREFIX (≥4,096 tokens), so stable blocks must stay first
+    #               and dynamic text last. Reordering silently kills cache
+    #               hits and multiplies input cost.
     role_header = _role_header(role, turn)
 
     # Block 1 — stable across turns (cached)

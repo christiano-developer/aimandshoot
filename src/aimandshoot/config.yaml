@@ -1,7 +1,10 @@
 # aimandshoot configuration
 # All values have sensible defaults — override as needed per project.
 
-# Models
+# Models — architect plans, builder executes.
+# These Anthropic defaults are provider-aware: with PROVIDER=google they are
+# automatically swapped for gemini-3.1-pro-preview / gemini-3.5-flash.
+# Set both to the same model for single-model operation.
 architect_model: claude-opus-4-6
 builder_model: claude-sonnet-4-6
 

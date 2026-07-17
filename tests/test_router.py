@@ -15,8 +15,11 @@ import pytest
 
 from aimandshoot.providers.router import (
     CACHE_MIN_TOKENS,
+    GEMINI_3_1_PRO,
+    GEMINI_3_5_FLASH,
     OPUS,
     SONNET,
+    VALID_MODELS,
     RouterConfig,
     RouterError,
     RouterResponse,
@@ -173,9 +176,29 @@ class TestProviderResolution:
     def test_fallback_to_api_key(self):
         assert _resolve_provider(None) == "anthropic"
 
-    @patch.dict(os.environ, {"PROVIDER": "", "ANTHROPIC_API_KEY": "", "VERTEX_PROJECT_ID": "my-proj"}, clear=False)
+    @patch.dict(os.environ, {"PROVIDER": "", "ANTHROPIC_API_KEY": "", "VERTEX_PROJECT_ID": "my-proj", "GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False)
     def test_fallback_to_vertex(self):
         assert _resolve_provider(None) == "vertex"
+
+    def test_explicit_google(self):
+        assert _resolve_provider("google") == "google"
+
+    def test_explicit_vertex_gemini(self):
+        assert _resolve_provider("vertex-gemini") == "vertex-gemini"
+
+    @patch.dict(os.environ, {"PROVIDER": "", "ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "g-key", "GOOGLE_API_KEY": ""}, clear=False)
+    def test_fallback_to_gemini_api_key(self):
+        # GEMINI_API_KEY is the docs-standard variable
+        assert _resolve_provider(None) == "google"
+
+    @patch.dict(os.environ, {"PROVIDER": "", "ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "", "GOOGLE_API_KEY": "g-key"}, clear=False)
+    def test_fallback_to_google_api_key_back_compat(self):
+        assert _resolve_provider(None) == "google"
+
+    @patch.dict(os.environ, {"PROVIDER": "", "ANTHROPIC_API_KEY": "sk-test", "GEMINI_API_KEY": "g-key"}, clear=False)
+    def test_anthropic_key_wins_over_gemini_key(self):
+        # Documented resolution order: Anthropic key first
+        assert _resolve_provider(None) == "anthropic"
 
 
 # ======================================================================
@@ -235,3 +258,60 @@ class TestRouterConfig:
     def test_timeout_is_configurable(self):
         cfg = RouterConfig(timeout=300.0)
         assert cfg.timeout == 300.0
+
+
+# ======================================================================
+# Gemini Catalog & Pricing (rates per ai.google.dev docs, 2026-07)
+# ======================================================================
+
+
+class TestGeminiCatalog:
+    def test_model_ids_match_current_docs(self):
+        # 3.1 Pro has no stable alias — the served ID is the -preview one
+        assert GEMINI_3_5_FLASH == "gemini-3.5-flash"
+        assert GEMINI_3_1_PRO == "gemini-3.1-pro-preview"
+
+    def test_gemini_models_are_valid(self):
+        assert GEMINI_3_5_FLASH in VALID_MODELS
+        assert GEMINI_3_1_PRO in VALID_MODELS
+
+
+class TestGeminiCostCalculation:
+    def test_flash_input_only(self):
+        # 3.5 Flash: $1.50 per million input tokens
+        assert abs(_calculate_cost(GEMINI_3_5_FLASH, 1_000_000, 0) - 1.50) < 0.001
+
+    def test_flash_output_only(self):
+        # 3.5 Flash: $9.00 per million output tokens
+        assert abs(_calculate_cost(GEMINI_3_5_FLASH, 0, 1_000_000) - 9.00) < 0.001
+
+    def test_pro_input_only(self):
+        # 3.1 Pro Preview: $2.00 per million input tokens (≤200k tier)
+        assert abs(_calculate_cost(GEMINI_3_1_PRO, 1_000_000, 0) - 2.00) < 0.001
+
+    def test_pro_output_only(self):
+        # 3.1 Pro Preview: $12.00 per million output tokens
+        assert abs(_calculate_cost(GEMINI_3_1_PRO, 0, 1_000_000) - 12.00) < 0.001
+
+    def test_flash_cached_read(self):
+        # Cached prefix tokens: $0.15 per million (90% off input)
+        cost = _calculate_cost(GEMINI_3_5_FLASH, 0, 0, cache_read_tokens=1_000_000)
+        assert abs(cost - 0.15) < 0.001
+
+    def test_pro_cached_read(self):
+        # Cached prefix tokens: $0.20 per million (90% off input)
+        cost = _calculate_cost(GEMINI_3_1_PRO, 0, 0, cache_read_tokens=1_000_000)
+        assert abs(cost - 0.20) < 0.001
+
+    def test_no_cache_write_premium(self):
+        # Gemini implicit caching has no write cost — unlike Anthropic
+        cost = _calculate_cost(GEMINI_3_5_FLASH, 0, 0, cache_write_tokens=1_000_000)
+        assert cost == 0.0
+
+    def test_cache_hit_turn_cheaper_than_cold_turn(self):
+        # A 6k-token prompt with a 4.5k cached prefix must cost less
+        cold = _calculate_cost(GEMINI_3_5_FLASH, 6_000, 2_000)
+        warm = _calculate_cost(
+            GEMINI_3_5_FLASH, 1_500, 2_000, cache_read_tokens=4_500
+        )
+        assert warm < cold

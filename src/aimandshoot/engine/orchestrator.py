@@ -89,6 +89,8 @@ class OrchestratorConfig:
         max_retries: int = 3,
         max_output_tokens: int = 4096,
         dashboard_enabled: bool = True,
+        architect_model: str = OPUS,
+        builder_model: str = SONNET,
     ):
         self.root = Path(root)
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -104,6 +106,10 @@ class OrchestratorConfig:
         self.max_retries = max_retries
         self.max_output_tokens = max_output_tokens
         self.dashboard_enabled = dashboard_enabled
+        # Which model plans (architect) and which executes (builder).
+        # Set both to the same model for single-model operation (e.g. Gemini).
+        self.architect_model = architect_model
+        self.builder_model = builder_model
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +145,9 @@ class Orchestrator:
         self.store.initialise()
         self.dashboard.start()
         self.dashboard.update_status(
-            operation="calling Opus to plan...", model="opus", status="running"
+            operation="calling architect to plan...",
+            model=self.config.architect_model,
+            status="running",
         )
 
         if context:
@@ -218,16 +226,19 @@ class Orchestrator:
         try:
             router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
             response = call_model(
-                prompt, OPUS, config=router_cfg, api_key=self.config.api_key
+                prompt,
+                self.config.architect_model,
+                config=router_cfg,
+                api_key=self.config.api_key,
             )
         except RouterError as e:
             self.dashboard.stop()
-            raise RuntimeError(f"Failed to call Opus for init: {e}") from e
+            raise RuntimeError(f"Failed to call architect for init: {e}") from e
 
         record_turn_cost(
             self.store,
             0,
-            OPUS,
+            self.config.architect_model,
             response.input_tokens,
             response.output_tokens,
             response.cost,
@@ -399,7 +410,7 @@ class Orchestrator:
         session = self.store.read_session()
         self.dashboard.update_status(
             turn=turn,
-            model="sonnet",
+            model=self.config.builder_model,
             operation="assembling prompt...",
             status="running",
             retry_count=sum(
@@ -415,14 +426,14 @@ class Orchestrator:
         )
         assembled = assemble_prompt(self.store, role="sonnet", config=assembler_cfg)
 
-        self.dashboard.update_status(operation="calling Sonnet...")
+        self.dashboard.update_status(operation="calling builder...")
 
         # Call model
         try:
             router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
             response = call_model(
                 assembled.dynamic_text or assembled.text,
-                SONNET,
+                self.config.builder_model,
                 config=router_cfg,
                 api_key=self.config.api_key,
                 cached_blocks=assembled.cached_blocks,
@@ -435,7 +446,7 @@ class Orchestrator:
         record_turn_cost(
             self.store,
             turn,
-            SONNET,
+            self.config.builder_model,
             response.input_tokens,
             response.output_tokens,
             response.cost,
@@ -542,7 +553,7 @@ class Orchestrator:
         self.store.update_session(opus_call_count=opus_count)
 
         self.dashboard.update_status(
-            model="opus",
+            model=self.config.architect_model,
             operation="replanning...",
             opus_call_count=opus_count,
         )
@@ -557,19 +568,19 @@ class Orchestrator:
             router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
             response = call_model(
                 assembled.text,
-                OPUS,
+                self.config.architect_model,
                 config=router_cfg,
                 api_key=self.config.api_key,
             )
         except RouterError as e:
-            self.dashboard.print(f"[red]Opus call failed: {e}[/red]")
+            self.dashboard.print(f"[red]Architect call failed: {e}[/red]")
             return False
 
         turn = self.store.read_session().get("turn", 0)
         record_turn_cost(
             self.store,
             turn,
-            OPUS,
+            self.config.architect_model,
             response.input_tokens,
             response.output_tokens,
             response.cost,

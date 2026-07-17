@@ -46,6 +46,10 @@ vertex = [
     "anthropic[vertex]>=0.40.0",
     "google-auth>=2.0",
 ]
+# Install with: pip install "aimandshoot[gemini]" — required for PROVIDER=google / vertex-gemini
+gemini = [
+    "google-genai>=1.0",
+]
 dev = [
     "pytest>=8.0",
     "pytest-mock>=3.0",
