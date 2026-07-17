@@ -23,7 +23,7 @@ class TestLiveAPICall:
     """Validates that a real API call round-trips correctly."""
 
     def test_sonnet_basic_call(self):
-        from aimandshoot.router import SONNET, RouterConfig, call_model
+        from aimandshoot.providers.router import SONNET, RouterConfig, call_model
 
         config = RouterConfig(max_tokens=100)
         response = call_model(
@@ -39,7 +39,7 @@ class TestLiveAPICall:
         assert response.provider == "anthropic"
 
     def test_opus_basic_call(self):
-        from aimandshoot.router import OPUS, RouterConfig, call_model
+        from aimandshoot.providers.router import OPUS, RouterConfig, call_model
 
         config = RouterConfig(max_tokens=50)
         response = call_model(
@@ -56,7 +56,7 @@ class TestLiveCostAccuracy:
     """Validates that our cost calculation matches what the API actually charges."""
 
     def test_sonnet_cost_within_bounds(self):
-        from aimandshoot.router import SONNET, RouterConfig, call_model, _calculate_cost
+        from aimandshoot.providers.router import SONNET, RouterConfig, call_model, _calculate_cost
 
         config = RouterConfig(max_tokens=200)
         response = call_model(
@@ -85,7 +85,7 @@ class TestLivePromptCaching:
     """
 
     def test_cache_hit_on_second_call(self):
-        from aimandshoot.router import SONNET, RouterConfig, call_model
+        from aimandshoot.providers.router import SONNET, RouterConfig, call_model
 
         config = RouterConfig(max_tokens=100)
 
@@ -126,7 +126,7 @@ class TestLivePromptCaching:
 
     def test_cache_saves_money(self):
         """Cache reads should cost less than normal input."""
-        from aimandshoot.router import SONNET, RouterConfig, call_model
+        from aimandshoot.providers.router import SONNET, RouterConfig, call_model
 
         config = RouterConfig(max_tokens=50)
         stable = "Context for cache test. " * 200
@@ -149,19 +149,19 @@ class TestLiveModelRouting:
     """Validates that the routing logic correctly dispatches to Sonnet vs Opus."""
 
     def test_sonnet_model_reported_correctly(self):
-        from aimandshoot.router import SONNET, RouterConfig, call_model
+        from aimandshoot.providers.router import SONNET, RouterConfig, call_model
 
         r = call_model("Say HI.", SONNET, config=RouterConfig(max_tokens=10))
         assert r.model == SONNET
 
     def test_opus_model_reported_correctly(self):
-        from aimandshoot.router import OPUS, RouterConfig, call_model
+        from aimandshoot.providers.router import OPUS, RouterConfig, call_model
 
         r = call_model("Say HI.", OPUS, config=RouterConfig(max_tokens=10))
         assert r.model == OPUS
 
     def test_invalid_model_raises(self):
-        from aimandshoot.router import RouterConfig, call_model
+        from aimandshoot.providers.router import RouterConfig, call_model
 
         with pytest.raises(ValueError, match="Unknown model"):
             call_model("test", "gpt-4o", config=RouterConfig(max_tokens=10))

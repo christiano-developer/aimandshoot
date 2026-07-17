@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Callable, Optional
 
-from .dashboard import read_single_key
-from .tools.base import ToolConfig, ToolResult
+from ..ui.dashboard import read_single_key
+from ..tools.base import ToolConfig, ToolResult
 
 
 class InterruptChoice(Enum):

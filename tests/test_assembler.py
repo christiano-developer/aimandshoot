@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from aimandshoot.assembler import (
+from aimandshoot.prompts.assembler import (
     BUDGET_HARD_MAX,
     BUDGET_TOTAL,
     AssemblerConfig,
@@ -21,7 +21,7 @@ from aimandshoot.assembler import (
     _extract_goal,
     _extract_lookahead,
 )
-from aimandshoot.plan_store import PlanStore
+from aimandshoot.state.plan_store import PlanStore
 
 
 # ======================================================================

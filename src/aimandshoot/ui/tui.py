@@ -365,7 +365,7 @@ class AimandshootApp(App):
             import os
             from pathlib import Path
 
-            from .plan_store import PlanStore
+            from ..state.plan_store import PlanStore
 
             root = Path(os.getcwd())
             ps = PlanStore(root)

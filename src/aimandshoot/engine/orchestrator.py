@@ -27,23 +27,23 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from .approvals import (
+from ..ui.approvals import (
     Decision,
     TurnSummary,
     make_file_diff,
     request_approval,
 )
-from .assembler import AssemblerConfig, assemble_opus_replan_prompt, assemble_prompt
-from .audit import (
+from ..prompts.assembler import AssemblerConfig, assemble_opus_replan_prompt, assemble_prompt
+from ..state.audit import (
     BudgetExceededError,
     enforce_budget,
     record_turn_cost,
 )
-from .dashboard import Dashboard
-from .log import get_logger
-from .parser import ParseError, parse_response
-from .plan_store import PlanStore
-from .router import OPUS, SONNET, RouterConfig, RouterError, call_model
+from ..ui.dashboard import Dashboard
+from ..log import get_logger
+from ..prompts.parser import ParseError, parse_response
+from ..state.plan_store import PlanStore
+from ..providers.router import OPUS, SONNET, RouterConfig, RouterError, call_model
 from .sandbox import (
     InterruptChoice,
     handle_interrupt,
@@ -51,7 +51,7 @@ from .sandbox import (
     is_interrupt_pending,
     remove_interrupt_handler,
 )
-from .snapshots import RollbackError, rollback_last
+from ..state.snapshots import RollbackError, rollback_last
 from .tests_runner import (
     build_retry_context,
     get_retry_status,
@@ -59,9 +59,9 @@ from .tests_runner import (
     reset_retry,
     run_tests,
 )
-from .tools.base import ToolConfig
-from .tools.str_replace import str_replace
-from .tools.write_file import write_file
+from ..tools.base import ToolConfig
+from ..tools.str_replace import str_replace
+from ..tools.write_file import write_file
 
 log = get_logger(__name__)
 
@@ -267,8 +267,8 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def _sync_dashboard_plan(self) -> None:
-        from .dashboard import parse_plan_for_dashboard
-        from .tui import get_app
+        from ..ui.dashboard import parse_plan_for_dashboard
+        from ..ui.tui import get_app
 
         session = self.store.read_session()
         active_phase = session.get("active_phase")
@@ -333,7 +333,7 @@ class Orchestrator:
 
     def _main_loop(self) -> None:
         # Inject store into TUI so human notes can be written directly
-        from .tui import get_app
+        from ..ui.tui import get_app
 
         app = get_app()
         if app is not None:

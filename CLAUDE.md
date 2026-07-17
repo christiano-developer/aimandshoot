@@ -71,9 +71,9 @@ record how reality diverged from it.
 ## Commands
 
 The repo ships a `.venv` (Python 3.14). Activate it first: `source .venv/bin/activate`.
-The package itself is **not pre-installed** in it — the tests run straight from the source tree
-(`python -m pytest` puts the repo root on `sys.path`), but running the `aimandshoot` CLI requires
-`pip install -e .` first.
+The package uses a **`src/` layout** — code lives in `src/aimandshoot/` and is *not* importable from
+the repo root. Tests and the CLI both require an editable install (`pip install -e ".[dev]"`, already
+done in the shipped `.venv`); this is deliberate — every test run exercises the installed package.
 
 ```bash
 # Install (editable) — Anthropic-only
@@ -123,30 +123,34 @@ User ─── CLI/Wizard ─── Orchestrator ─┬── Router ───�
 
 ## Module Map
 
+Package root: `src/aimandshoot/`. Subpackages by domain: `engine/` (agent loop), `state/` (filesystem
+state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (human interface),
+`tools/` (file/shell operations). `cli.py` and `log.py` sit at the package top level.
+
 | Module | Purpose | Key Entry Points |
 |---|---|---|
 | `cli.py` | CLI + interactive wizard (argparse + questionary) | `main()`, `cmd_wizard()`, `cmd_init()`, `cmd_start()` |
-| `orchestrator.py` | Main loop, turn execution, Opus escalation, file ops | `Orchestrator.run()`, `_execute_turn()`, `_escalate_to_opus()` |
-| `plan_store.py` | All filesystem I/O for plan state (sole source of truth) | `PlanStore.*` — read/write master_plan, subplans, session, audit |
-| `assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
-| `router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries | `call_model()` |
-| `parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
+| `engine/orchestrator.py` | Main loop, turn execution, Opus escalation, file ops | `Orchestrator.run()`, `_execute_turn()`, `_escalate_to_opus()` |
+| `engine/sandbox.py` | Dry-run mode + Ctrl+C interrupt handling | `handle_interrupt()` |
+| `engine/tests_runner.py` | Auto-test runner + retry budget manager | `run_tests()`, `record_failure()` |
+| `engine/workers.py` | Parallel Sonnet worker coordination (infra, not wired in) | `run_parallel()`, `check_conflicts()` |
+| `state/plan_store.py` | All filesystem I/O for plan state (sole source of truth) | `PlanStore.*` — read/write master_plan, subplans, session, audit |
+| `state/snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
+| `state/audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
+| `providers/router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries | `call_model()` |
+| `providers/mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
+| `prompts/assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
+| `prompts/parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
+| `ui/tui.py` | Full-screen Textual TUI (plan, status, summary, menu, pagers) | `AimandshootApp`, `PagerScreen` |
+| `ui/dashboard.py` | Adapter bridging orchestrator → TUI panels | `Dashboard.*` |
+| `ui/approvals.py` | Human-in-the-loop approval gate | `request_approval()` |
 | `tools/base.py` | Shared types: ToolConfig, ToolResult, whitelist/blacklist | `whitelist_check()`, `size_check()`, `root_check()` |
 | `tools/write_file.py` | Full file creation with safety guards | `write_file()` |
 | `tools/str_replace.py` | Surgical single-occurrence string replacement | `str_replace()` |
 | `tools/read_file.py` | Read file contents (root-checked) | `read_file()` |
 | `tools/run_bash.py` | Execute shell commands with timeout + dangerous-command filter | `run_bash()` |
 | `tools/list_files.py` | Directory tree listing | `list_files()` |
-| `approvals.py` | Human-in-the-loop approval gate | `request_approval()` |
-| `audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
-| `snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
-| `sandbox.py` | Dry-run mode + Ctrl+C interrupt handling | `handle_interrupt()` |
-| `dashboard.py` | Adapter bridging orchestrator → TUI panels | `Dashboard.*` |
-| `tui.py` | Full-screen Textual TUI (plan, status, summary, menu) | `AimandshootApp` |
 | `log.py` | Rotating-file logging setup | `get_logger()`, `setup_logging()` |
-| `workers.py` | Parallel Sonnet worker coordination (infra, not wired in) | `run_parallel()`, `check_conflicts()` |
-| `mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
-| `tests_runner.py` | Auto-test runner + retry budget manager | `run_tests()`, `record_failure()` |
 
 ## Filesystem Layout — the *target* project's runtime state
 
@@ -226,20 +230,20 @@ project-root/
 
 - **Adding a tool**: create `tools/new_tool.py` using `ToolConfig`/`ToolResult`; call `whitelist_check()`
   for writes, `root_check()` for reads, `resolve()` for paths; add regex extraction in
-  `orchestrator._apply_file_changes()`.
+  `engine/orchestrator._apply_file_changes()`.
 - **Adding a CLI command**: add a handler in `cli.py`, register it in `build_parser()` subparsers and the
   `dispatch` dict in `main()`.
-- **Changing prompt structure**: edit `assembler.py` section budgets + `_render_sections()` order; update
-  `parser.py` if you add XML tags.
-- **Adding a provider/model**: extend `router.py` (`VALID_MODELS`, client builder, `call_model` routing)
-  and the wizard in `cli.py`.
+- **Changing prompt structure**: edit `prompts/assembler.py` section budgets + `_render_sections()` order;
+  update `prompts/parser.py` if you add XML tags.
+- **Adding a provider/model**: extend `providers/router.py` (`VALID_MODELS`, client builder, `call_model`
+  routing) and the wizard in `cli.py`.
 
 ## Deferred / Known Limitations
 
 Historical milestones and the full fixed-issue ledger live in **`AGENTS.md`**; the live backlog of deferred
 tasks lives at the bottom of **`AI_LOG.md`**. Current standing limitations:
 
-- `workers.py` is infrastructure only — never imported by the orchestrator.
+- `engine/workers.py` is infrastructure only — never imported by the orchestrator.
 - `_is_gitignored()` uses `fnmatch`, not `pathspec` — no negation / directory-only / nested-gitignore support.
 - Windows unsupported (`termios` in the plain-terminal key reader).
 - Vertex/Gemini prompt caching not enabled (`_build_content()` skips cache blocks for non-Anthropic).

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import asyncio
 
-from aimandshoot.approvals import TurnSummary, make_file_diff
-from aimandshoot.tui import (
+from aimandshoot.ui.approvals import TurnSummary, make_file_diff
+from aimandshoot.ui.tui import (
     MENU_WAITING,
     AimandshootApp,
     PagerScreen,

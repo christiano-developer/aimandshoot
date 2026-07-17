@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from aimandshoot.router import (
+from aimandshoot.providers.router import (
     CACHE_MIN_TOKENS,
     OPUS,
     SONNET,

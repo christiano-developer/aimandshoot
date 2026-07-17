@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MIT license, contribution guide, CI workflow, and full package metadata (open-source readiness pass).
 
 ### Changed
+- Package ported to a `src/` layout and reorganized into domain subpackages: `engine/`, `state/`,
+  `providers/`, `prompts/`, `ui/`, `tools/`. Imports change accordingly (e.g.
+  `aimandshoot.router` → `aimandshoot.providers.router`); an editable install is now required to
+  run the tests.
 - Plan panel collapses fully completed phases to one line; budget shown as a progress bar.
 - `Escape` on the steering-note field now cancels editing without clearing a previously saved note.
 

@@ -39,7 +39,7 @@ from typing import Optional
 
 import anthropic
 
-from .log import get_logger
+from ..log import get_logger
 
 log = get_logger(__name__)
 
@@ -451,7 +451,7 @@ def _build_client(
         try:
             from pathlib import Path
 
-            from .plan_store import PlanStore
+            from ..state.plan_store import PlanStore
 
             root = Path(os.environ.get("MOCK_PROJECT_ROOT", "."))
             _ps = PlanStore(root)

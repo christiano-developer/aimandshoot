@@ -3,11 +3,11 @@ test_audit.py — Tests for cost tracking, budget enforcement, and audit queries
 """
 from __future__ import annotations
 import pytest
-from aimandshoot.audit import (
+from aimandshoot.state.audit import (
     BudgetExceededError, BudgetStatus, SessionCost,
     check_budget, enforce_budget, get_session_cost, record_turn_cost,
 )
-from aimandshoot.plan_store import PlanStore
+from aimandshoot.state.plan_store import PlanStore
 
 
 class TestRecordTurnCost:

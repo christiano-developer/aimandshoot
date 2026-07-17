@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from aimandshoot.plan_store import PlanStore
+from aimandshoot.state.plan_store import PlanStore
 from aimandshoot.tools.base import ToolConfig
 
 

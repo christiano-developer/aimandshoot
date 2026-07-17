@@ -23,17 +23,17 @@ import yaml
 from dotenv import load_dotenv
 
 from . import __version__
-from .audit import (
+from .state.audit import (
     format_audit_events,
     format_cost_report,
     get_session_cost,
     query_audit,
 )
-from .dashboard import parse_plan_for_dashboard
+from .ui.dashboard import parse_plan_for_dashboard
 from .log import get_logger, setup_logging
-from .orchestrator import Orchestrator, OrchestratorConfig
-from .plan_store import PlanStore
-from .snapshots import RollbackError, rollback_last, rollback_to
+from .engine.orchestrator import Orchestrator, OrchestratorConfig
+from .state.plan_store import PlanStore
+from .state.snapshots import RollbackError, rollback_last, rollback_to
 
 log = get_logger(__name__)
 
@@ -120,7 +120,7 @@ def cmd_init(args, root: Path) -> None:
 
 def cmd_start(args, root: Path) -> None:
     """Start runs the orchestrator in a thread, TUI in the main thread."""
-    from .tui import AimandshootApp
+    from .ui.tui import AimandshootApp
 
     overrides = {
         "sandbox": args.sandbox,
@@ -425,7 +425,7 @@ def cmd_wizard(root: Path) -> None:
     Interactive wizard — the primary UX. Launched when aimandshoot is run
     with no arguments. Mirrors the create-next-app flow.
     """
-    from .orchestrator import Orchestrator
+    from .engine.orchestrator import Orchestrator
 
     # ── Header ──────────────────────────────────────────────────────────
     print(f"\n  aimandshoot v{__version__}")
@@ -529,7 +529,7 @@ def cmd_wizard(root: Path) -> None:
             print("  No session found in this directory.")
             return
         session = store.read_session()
-        from .audit import get_session_cost
+        from .state.audit import get_session_cost
 
         sc = get_session_cost(store)
         goal_line = (
@@ -730,7 +730,7 @@ def cmd_wizard(root: Path) -> None:
 
 def _run_with_tui(orch: "Orchestrator") -> None:
     """Launch the TUI with the orchestrator running in a background thread."""
-    from .tui import AimandshootApp
+    from .ui.tui import AimandshootApp
 
     app = AimandshootApp()
 

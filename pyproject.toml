@@ -62,8 +62,7 @@ Changelog = "https://github.com/christiano-developer/aimandshoot/blob/main/CHANG
 aimandshoot = "aimandshoot.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["aimandshoot*"]
+where = ["src"]
 
 [tool.setuptools.package-data]
 aimandshoot = ["config.yaml"]

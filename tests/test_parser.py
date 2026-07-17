@@ -3,7 +3,7 @@ test_parser.py — Tests for XML response extraction and parse_response().
 """
 from __future__ import annotations
 import pytest
-from aimandshoot.parser import ParseError, ParsedResponse, extract_tag, parse_response
+from aimandshoot.prompts.parser import ParseError, ParsedResponse, extract_tag, parse_response
 
 VALID_RESPONSE = """
 <task_result>
