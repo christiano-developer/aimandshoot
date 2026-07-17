@@ -24,12 +24,31 @@ Per-turn prompt distillation keeps every prompt under 6K tokens regardless of pr
 
 ### Install
 
-```bash
-pip install -e .
+aimandshoot is a CLI tool — install it with [pipx](https://pipx.pypa.io/) (or
+[`uv tool`](https://docs.astral.sh/uv/guides/tools/)). This gives it its own isolated
+environment: its dependencies resolve cleanly against nothing, never touch your projects,
+and only the `aimandshoot` command lands on your PATH.
 
-# Or with Vertex AI support:
-pip install -e ".[vertex]"
+```bash
+# From GitHub (PyPI release planned — will become `pipx install aimandshoot`):
+pipx install git+https://github.com/christiano-developer/aimandshoot.git
+
+# Or with uv:
+uv tool install git+https://github.com/christiano-developer/aimandshoot.git
+
+# With Vertex AI support:
+pipx install "aimandshoot[vertex] @ git+https://github.com/christiano-developer/aimandshoot.git"
 ```
+
+To upgrade or remove:
+
+```bash
+pipx upgrade aimandshoot
+pipx uninstall aimandshoot
+```
+
+> Installing with plain `pip` into a virtualenv also works (see [Development](#development)),
+> but pipx is the recommended path for end users.
 
 ### Configure
 
@@ -217,9 +236,10 @@ outcomes/                 # Turn outcomes and snapshots
 ## Development
 
 ```bash
-# Clone and install in dev mode
-git clone https://github.com/yourusername/aimandshoot.git
+# Clone and install in dev mode (editable, inside a venv — not pipx)
+git clone https://github.com/christiano-developer/aimandshoot.git
 cd aimandshoot
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
 # Run with mock provider (no API key needed)

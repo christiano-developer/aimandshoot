@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - MIT license, contribution guide, CI workflow, and full package metadata (open-source readiness pass).
 
+### Changed
+- pipx (or `uv tool`) documented as the recommended install path for end users; plain `pip` relegated
+  to development setups.
+
 ## [0.1.0] — 2026-05
 
 Initial development version.
