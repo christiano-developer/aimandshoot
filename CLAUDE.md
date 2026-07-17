@@ -1,0 +1,246 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+> **What it is:** A structured episodic AI coding agent. Claude Opus (architect) decomposes goals into
+> phased plans; Claude Sonnet (builder) executes one task per turn. All state is filesystem-based —
+> the agent can be paused, resumed, and rolled back across process restarts.
+
+---
+
+## Development Workflow — Logging Discipline (read first, follow every session)
+
+This project is developed **episodically**: sessions are short-lived and stateless, so the *only*
+memory that survives between sessions is what gets written to disk. Every session MUST both **consume**
+the prior log state and **produce** new log entries. This is not optional bookkeeping — it is how a
+future session recovers the freshest state of the codebase, the core intent, and the deferred backlog.
+
+### Two logs, two jobs
+
+| File | Granularity | What goes in it | Who reads it |
+|---|---|---|---|
+| `AGENTS.md` | **Milestone** — one line per feat | Major development feats only: a shipped feature, a subsystem added, a class of bugs fixed. Newest at top. | A session orienting on "what does this project already do?" |
+| `AI_LOG.md` | **Task** — one block per task | The full record for each planned change: **Plan → Verification → Outcome**, including tests run, how the result **differed from the plan**, why the work **branched into a modification**, and any **deferred / follow-up** tasks it spawned. Newest at top. | A session picking up mid-stream or auditing why a thing was done. |
+
+`docs/roadmap.md` is the **main plan / roadmap** — the intended direction. `AI_LOG.md` entries
+record how reality diverged from it.
+
+> **Note:** `AGENTS.md` and `AI_LOG.md` are **gitignored** — they are local session memory for this
+> workflow, not part of the published repo. On a fresh clone they won't exist; create them on first
+> use (seed `AI_LOG.md` with the template below).
+
+### The loop every session runs
+
+1. **Gain context (before touching code).**
+   - Read this `CLAUDE.md` (architecture + invariants).
+   - Read `AGENTS.md` (what's already been built).
+   - Read the **top of `AI_LOG.md`** (the last few task blocks — recent state, open deviations, deferred work).
+   - Skim `docs/roadmap.md` (the roadmap you're executing against).
+2. **Plan (before implementing).** Append a new task block to the **top** of `AI_LOG.md` using the
+   template below, filling in **Plan** and **Verification strategy**. Do this *before* writing code so
+   the intent is captured even if the session is interrupted.
+3. **Implement.** Make the change. Keep it scoped to the task block you wrote.
+4. **Verify.** Run the verification you planned (see Commands). Record the actual command(s) and result.
+5. **Record outcome (before ending the session).** Complete the task block: **Outcome**, **Verification
+   results**, **Deviations from plan**, **Deferred / follow-up**. Be honest — a task that half-worked or
+   branched into something else is exactly what the next session needs to know.
+6. **Promote milestones.** If the task shipped a major feat, add one dated line to the top of `AGENTS.md`.
+
+> Rule of thumb: `AI_LOG.md` gets an entry for **every** planned change. `AGENTS.md` gets a line only when
+> something **notable** shipped. When in doubt, log to `AI_LOG.md`.
+
+### `AI_LOG.md` entry template
+
+```markdown
+## YYYY-MM-DD — <task title>
+**Status:** planned | in-progress | done | branched | deferred
+**Roadmap ref:** <docs/roadmap.md step, or "ad-hoc">
+
+**Plan:** <what you set out to do, and the intended approach>
+**Files:** <files expected to change>
+**Verification strategy:** <tests / commands / manual run you'll use to prove it works>
+
+**Outcome:** <what actually happened>
+**Verification results:** <exact command(s) + pass/fail, e.g. `pytest tests/ -q` → 181 passed, 8 skipped>
+**Deviations from plan:** <how the result differed from the plan / why it branched — "none" is a valid answer>
+**Deferred / follow-up:** <new tasks this spawned; carry them forward so they aren't lost>
+```
+
+---
+
+## Commands
+
+The repo ships a `.venv` (Python 3.14). Activate it first: `source .venv/bin/activate`.
+The package itself is **not pre-installed** in it — the tests run straight from the source tree
+(`python -m pytest` puts the repo root on `sys.path`), but running the `aimandshoot` CLI requires
+`pip install -e .` first.
+
+```bash
+# Install (editable) — Anthropic-only
+pip install -e .
+# Install with Vertex AI extras, or dev tooling
+pip install -e ".[vertex]"
+pip install -e ".[dev]"
+
+# Run the full test suite (project's own tests)
+python -m pytest tests/ -q
+
+# Run one test file / one test
+python -m pytest tests/test_plan_store.py -q
+python -m pytest tests/test_router.py::test_call_model_retries -q
+python -m pytest tests/ -k "assembler" -q      # by keyword
+
+# Run the agent against a target project (no API key needed — scripted mock)
+PROVIDER=mock MOCK_MODE=realistic aimandshoot
+
+# Tail the runtime log
+tail -f ~/.config/aimandshoot/logs/aimandshoot.log
+```
+
+There is **no linter/formatter configured** (no ruff/black/mypy). Match the existing style; don't add a
+tooling stack unless a task asks for it. `test_command` in `config.yaml` (`python -m pytest tests/ -x -q`)
+is what the *agent* runs against a **target** project — it is not this repo's own CI command.
+
+> ⚠️ Two distinct test contexts. **This repo's tests** live in `tests/` and verify aimandshoot itself
+> (run them with the commands above). The `test_command` config value is aimandshoot's setting for the
+> *end-user's* project. Don't conflate them.
+
+---
+
+## Architecture Overview
+
+```
+User ─── CLI/Wizard ─── Orchestrator ─┬── Router ──── Anthropic / Vertex / Gemini / Mock
+                                       ├── Assembler ── PlanStore (filesystem)
+                                       ├── Parser ───── XML response extraction
+                                       ├── Tools ────── write_file, str_replace, read_file, run_bash, list_files
+                                       ├── Approvals ── TUI / plain terminal gate
+                                       ├── Audit ────── cost tracking, budget enforcement
+                                       ├── Snapshots ── per-turn file rollback
+                                       ├── TestRunner ─ auto-test after file writes
+                                       └── Dashboard ── Textual TUI status push
+```
+
+## Module Map
+
+| Module | Purpose | Key Entry Points |
+|---|---|---|
+| `cli.py` | CLI + interactive wizard (argparse + questionary) | `main()`, `cmd_wizard()`, `cmd_init()`, `cmd_start()` |
+| `orchestrator.py` | Main loop, turn execution, Opus escalation, file ops | `Orchestrator.run()`, `_execute_turn()`, `_escalate_to_opus()` |
+| `plan_store.py` | All filesystem I/O for plan state (sole source of truth) | `PlanStore.*` — read/write master_plan, subplans, session, audit |
+| `assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
+| `router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries | `call_model()` |
+| `parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
+| `tools/base.py` | Shared types: ToolConfig, ToolResult, whitelist/blacklist | `whitelist_check()`, `size_check()`, `root_check()` |
+| `tools/write_file.py` | Full file creation with safety guards | `write_file()` |
+| `tools/str_replace.py` | Surgical single-occurrence string replacement | `str_replace()` |
+| `tools/read_file.py` | Read file contents (root-checked) | `read_file()` |
+| `tools/run_bash.py` | Execute shell commands with timeout + dangerous-command filter | `run_bash()` |
+| `tools/list_files.py` | Directory tree listing | `list_files()` |
+| `approvals.py` | Human-in-the-loop approval gate | `request_approval()` |
+| `audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
+| `snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
+| `sandbox.py` | Dry-run mode + Ctrl+C interrupt handling | `handle_interrupt()` |
+| `dashboard.py` | Adapter bridging orchestrator → TUI panels | `Dashboard.*` |
+| `tui.py` | Full-screen Textual TUI (plan, status, summary, menu) | `AimandshootApp` |
+| `log.py` | Rotating-file logging setup | `get_logger()`, `setup_logging()` |
+| `workers.py` | Parallel Sonnet worker coordination (infra, not wired in) | `run_parallel()`, `check_conflicts()` |
+| `mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
+| `tests_runner.py` | Auto-test runner + retry budget manager | `run_tests()`, `record_failure()` |
+
+## Filesystem Layout — the *target* project's runtime state
+
+This is state aimandshoot writes **into the project it is building** (not this repo). Distinguish it from
+the **development logs** (`AGENTS.md`, `AI_LOG.md`, `docs/roadmap.md`) which describe *this* codebase.
+
+```
+project-root/
+├── plans/
+│   ├── master_plan.md       # Top-level goal, phases, constraints (Opus writes)
+│   ├── current_task.md      # Active task definition (Opus writes)
+│   ├── completed.md         # Append-only log of completed turns
+│   ├── human_note.md        # Human steering note (injected into next prompt)
+│   └── subplans/phaseN.md   # Per-phase task lists with checkbox states
+├── outcomes/
+│   ├── turn_NNNN.md         # Per-turn outcome records
+│   └── snapshots/turn_NNNN/ # Pre-edit file backups for rollback
+├── .aimandshoot/
+│   ├── session.json         # Session state: turn, cost, retry counts
+│   └── audit.jsonl          # Append-only event log (every model call, file write)
+└── config.yaml              # User-configurable settings
+```
+
+## Data Flow (One Turn)
+
+1. `_execute_turn()` increments turn, checks retry budget
+2. `assemble_prompt()` reads plan store → builds XML prompt with cache split + token budgets
+3. `call_model()` sends to the builder model (Anthropic/Vertex/Gemini) with retries + backoff
+4. `parse_response()` extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>`
+5. `_apply_file_changes()` regex-extracts `<write_file>` / `<str_replace>` from task_result, applies via tools
+6. `run_tests()` runs the target project's test suite if files were written
+7. `request_approval()` blocks on TUI decision (approve / reject / pause / replan)
+8. `_finalise_turn()` writes plan updates, outcome, resets retries
+
+## Key Design Decisions
+
+- **Stateless between turns**: all state in the filesystem; the process can crash and resume.
+- **Per-turn prompt distillation**: every prompt assembled fresh from the plan store, kept under ~6K tokens.
+- **Prompt caching**: 3-block split (stable / per-phase / per-turn) for the Anthropic cache API.
+- **XML response contract**: the model must produce exactly 3 XML sections — `parser.py` enforces this.
+- **str_replace exact-once**: the target string must appear exactly once, preventing ambiguous edits.
+- **Retry → Opus escalation**: after `max_retries` failures, auto-escalate to Opus for replanning.
+- **Model strategy** (`config.yaml: model_strategy`): `dual` (Opus plans + Sonnet executes) or `single`
+  (one model does both — the only mode for Gemini).
+
+## Configuration Hierarchy (later overrides earlier)
+
+1. Package-bundled `config.yaml` (fallback default)
+2. Project-level `config.yaml`
+3. `.env` / `~/.config/aimandshoot/.env` (provider credentials)
+4. CLI arguments (override at invocation time)
+5. Opus-detected values (test_command, stack — from init)
+
+## Provider Support
+
+| Provider | Auth | Config |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | Direct Anthropic API |
+| `vertex` | Google ADC (`gcloud auth application-default login`) | `VERTEX_PROJECT_ID`, `VERTEX_REGION` |
+| `google` / `vertex-gemini` | `GOOGLE_API_KEY` (or ADC) | Gemini, single-model strategy only |
+| `mock` | None | `MOCK_MODE=realistic\|dumb`, `MOCK_PROJECT_ROOT` |
+
+## Safety Invariants (do not regress these)
+
+- **Writes** (`write_file`, `str_replace`) always pass `whitelist_check()` + `size_check()` before touching
+  disk. `NEVER_WRITE_PATTERNS` unconditionally blocks secrets (`.env`, `.pem`, `.key`, `id_rsa`, …).
+- **Reads** (`read_file`) pass `root_check()` — no path traversal outside the project root, no secret files.
+- **Plan files** (`plans/`, `.aimandshoot/`) are blacklisted from model writes — the agent cannot edit its
+  own state store.
+- **run_bash** rejects `_DANGEROUS_PATTERNS` (`rm -rf /`, fork bombs, `curl | bash`, `dd if=`, `mkfs.*`) in
+  **all** modes, including auto-approval.
+- **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
+- **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
+  `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.
+
+## Common Development Patterns
+
+- **Adding a tool**: create `tools/new_tool.py` using `ToolConfig`/`ToolResult`; call `whitelist_check()`
+  for writes, `root_check()` for reads, `resolve()` for paths; add regex extraction in
+  `orchestrator._apply_file_changes()`.
+- **Adding a CLI command**: add a handler in `cli.py`, register it in `build_parser()` subparsers and the
+  `dispatch` dict in `main()`.
+- **Changing prompt structure**: edit `assembler.py` section budgets + `_render_sections()` order; update
+  `parser.py` if you add XML tags.
+- **Adding a provider/model**: extend `router.py` (`VALID_MODELS`, client builder, `call_model` routing)
+  and the wizard in `cli.py`.
+
+## Deferred / Known Limitations
+
+Historical milestones and the full fixed-issue ledger live in **`AGENTS.md`**; the live backlog of deferred
+tasks lives at the bottom of **`AI_LOG.md`**. Current standing limitations:
+
+- `workers.py` is infrastructure only — never imported by the orchestrator.
+- TUI `edit` (`e`) decision falls through to `PAUSE`; `EDITOR` integration works only in the plain-terminal fallback.
+- `_is_gitignored()` uses `fnmatch`, not `pathspec` — no negation / directory-only / nested-gitignore support.
+- Windows unsupported (`termios` in the plain-terminal key reader).
+- Vertex/Gemini prompt caching not enabled (`_build_content()` skips cache blocks for non-Anthropic).
