@@ -52,12 +52,19 @@ pipx uninstall aimandshoot
 
 ### Configure
 
+Configuration is **per project**: credentials live in a `.env.aas` file in the
+project root (auto-added to that project's `.gitignore`), and model choices in
+`config.yaml` next to it.
+
 ```bash
-# Interactive setup — creates ~/.config/aimandshoot/.env
+# Interactive setup — run inside your project; asks provider, API key, and
+# which models to use, then writes ./.env.aas + ./config.yaml
 aimandshoot configure
 ```
 
-Or manually create a `.env` file (see [`.env.example`](.env.example)):
+Running bare `aimandshoot` in a project with no credentials triggers the same
+setup inline. Or manually create a `.env.aas` file
+(see [`.env.aas.example`](.env.aas.example)):
 
 ```env
 # Anthropic direct

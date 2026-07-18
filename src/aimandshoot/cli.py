@@ -39,11 +39,20 @@ from .state.snapshots import RollbackError, rollback_last, rollback_to
 log = get_logger(__name__)
 
 
-def _load_credentials():
-    global_env = Path.home() / ".config" / "aimandshoot" / ".env"
-    if global_env.exists():
-        load_dotenv(global_env)
-    load_dotenv(override=False)  # local .env as optional override
+def _load_credentials(root: Path | None = None):
+    """
+    Load provider credentials. Precedence (first hit wins, real env highest):
+      1. real environment variables
+      2. <root>/.env.aas            — project-local, written by configure/wizard
+      3. <root>/.env                — legacy project-local
+      4. ~/.config/aimandshoot/.env — legacy global (read-only fallback)
+    """
+    base = root or Path.cwd()
+    load_dotenv(base / ".env.aas", override=False)
+    load_dotenv(base / ".env", override=False)
+    legacy_global = Path.home() / ".config" / "aimandshoot" / ".env"
+    if legacy_global.exists():
+        load_dotenv(legacy_global, override=False)
 
 
 # NOTE: _load_credentials() is intentionally NOT called at module import time.
@@ -270,11 +279,100 @@ def cmd_cost(args, root: Path) -> None:
     print(format_cost_report(sc))
 
 
+# Per-provider model menus for the setup flows. A session routes every call
+# through one provider, so the choices must stay within that provider's IDs.
+_MODEL_CHOICES: dict[str, dict[str, object]] = {
+    "anthropic": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
+    "vertex": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
+    "google": {
+        "architect": GEMINI_3_1_PRO,
+        "builder": GEMINI_3_5_FLASH,
+        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
+    },
+}
+
+
+def _prompt_models(provider: str) -> tuple[str, str] | None:
+    """
+    Ask which models to run as architect/builder for this provider.
+    Returns (architect, builder), or None if cancelled or the provider has
+    nothing to pick (mock).
+    """
+    pair = _MODEL_CHOICES.get(provider)
+    if pair is None:
+        return None
+    rec_a, rec_b = str(pair["architect"]), str(pair["builder"])
+    all_models = [str(m) for m in pair["all"]]  # type: ignore[union-attr]
+
+    choice = questionary.select(
+        "  Models?",
+        choices=[
+            f"recommended — {rec_a} plans, {rec_b} builds",
+            f"single — {rec_b} for everything (cheapest)",
+            f"single — {rec_a} for everything (highest quality)",
+            "custom",
+        ],
+    ).ask()
+    if choice is None:
+        return None
+    if choice.startswith("recommended"):
+        return rec_a, rec_b
+    if choice.startswith("single"):
+        model = rec_b if rec_b in choice else rec_a
+        return model, model
+
+    architect = questionary.select(
+        "  Architect (plans)?", choices=all_models, default=rec_a
+    ).ask()
+    if architect is None:
+        return None
+    builder = questionary.select(
+        "  Builder (executes)?", choices=all_models, default=rec_b
+    ).ask()
+    if builder is None:
+        return None
+    return architect, builder
+
+
+def _persist_models(root: Path, architect: str, builder: str) -> None:
+    """
+    Write architect_model/builder_model into <root>/config.yaml, replacing the
+    keys line-by-line so an existing hand-edited config keeps its comments.
+    """
+    config_path = root / "config.yaml"
+    lines = config_path.read_text().splitlines() if config_path.exists() else []
+    if not lines:
+        lines = [
+            "# aimandshoot project config — created by the setup wizard.",
+            "# All other settings fall back to the bundled defaults (see README).",
+        ]
+    for key, value in (("architect_model", architect), ("builder_model", builder)):
+        for i, line in enumerate(lines):
+            if line.strip().startswith(f"{key}:"):
+                lines[i] = f"{key}: {value}"
+                break
+        else:
+            lines.append(f"{key}: {value}")
+    config_path.write_text("\n".join(lines) + "\n")
+
+
+def _ensure_gitignored(root: Path) -> None:
+    """Keep the project-local credential file out of version control."""
+    gitignore = root / ".gitignore"
+    if gitignore.exists():
+        entries = [line.strip() for line in gitignore.read_text().splitlines()]
+        if ".env.aas" in entries:
+            return
+        with gitignore.open("a") as f:
+            f.write("\n.env.aas\n")
+    else:
+        gitignore.write_text(".env.aas\n")
+    print("  ✔ Added .env.aas to .gitignore")
+
+
 def cmd_configure(args, root: Path) -> None:
-    """Provider-aware configure. Replaces the old key-only version."""
-    config_dir = Path.home() / ".config" / "aimandshoot"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    env_path = config_dir / ".env"
+    """Provider-aware configure — writes project-local .env.aas + config.yaml."""
+    env_path = root / ".env.aas"
 
     print("\n  aimandshoot configure")
     print("  " + "─" * 42 + "\n")
@@ -305,18 +403,16 @@ def cmd_configure(args, root: Path) -> None:
         env_lines.append(f"ANTHROPIC_API_KEY={key}")
 
     elif provider == "google":
-        print('  Gemini via google-genai — requires: pip install "aimandshoot[gemini]"')
+        print(
+            "  Gemini via google-genai — requires: pipx inject aimandshoot google-genai"
+        )
+        print('  (or, in a venv: pip install "aimandshoot[gemini]")')
         print("  Get a key at: https://aistudio.google.com/apikey\n")
         key = questionary.password("  Gemini API key:").ask()
         if not key:
             print("  No key entered. Cancelled.")
             return
         env_lines.append(f"GEMINI_API_KEY={key}")
-        print(
-            "  Models default to gemini-3.1-pro-preview (architect) / "
-            "gemini-3.5-flash (builder);\n"
-            "  override with architect_model / builder_model in config.yaml."
-        )
 
     elif provider == "vertex":
         import subprocess
@@ -359,9 +455,19 @@ def cmd_configure(args, root: Path) -> None:
             return
         env_lines += [f"MOCK_MODE={mock_mode}", "MOCK_PROJECT_ROOT=."]
 
+    models = _prompt_models(provider)
+
     env_path.write_text("\n".join(env_lines) + "\n")
     os.chmod(env_path, 0o600)
-    print(f"\n  ✔ Saved to {env_path}\n")
+    _ensure_gitignored(root)
+    print(f"\n  ✔ Credentials saved to {env_path}")
+    if models:
+        _persist_models(root, *models)
+        print(
+            f"  ✔ Models saved to {root / 'config.yaml'} "
+            f"({models[0]} plans / {models[1]} builds)"
+        )
+    print()
 
 
 # ---------------------------------------------------------------------------
@@ -417,14 +523,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    # Load credentials and set up logging before anything else.
-    # Doing this here (not at module import time) prevents test pollution.
-    _load_credentials()
-    setup_logging()
-
+    # Parse args first so the project root is known, then load credentials
+    # from it. Doing this here (not at module import time) prevents test
+    # pollution.
     parser = build_parser()
     args = parser.parse_args()
     root = Path(args.project).resolve()
+
+    _load_credentials(root)
+    setup_logging()
 
     log.info(
         "aimandshoot %s starting — command: %s  root: %s",
@@ -469,7 +576,7 @@ def cmd_wizard(root: Path) -> None:
     print("  " + "─" * 42 + "\n")
 
     # ── Inline configure if no credentials found ────────────────────────
-    _load_credentials()
+    _load_credentials(root)
     _needs_configure = (
         not os.environ.get("ANTHROPIC_API_KEY")
         and not os.environ.get("VERTEX_PROJECT_ID")
@@ -486,9 +593,7 @@ def cmd_wizard(root: Path) -> None:
         if provider is None:
             return
 
-        config_dir = Path.home() / ".config" / "aimandshoot"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        env_path = config_dir / ".env"
+        env_path = root / ".env.aas"
         env_lines = [f"PROVIDER={provider}"]
 
         if provider == "anthropic":
@@ -501,8 +606,10 @@ def cmd_wizard(root: Path) -> None:
 
         elif provider == "google":
             print(
-                '  Gemini via google-genai — requires: pip install "aimandshoot[gemini]"'
+                "  Gemini via google-genai — requires: "
+                "pipx inject aimandshoot google-genai"
             )
+            print('  (or, in a venv: pip install "aimandshoot[gemini]")')
             print("  Get a key at: https://aistudio.google.com/apikey\n")
             key = questionary.password("  Gemini API key:").ask()
             if not key:
@@ -554,10 +661,20 @@ def cmd_wizard(root: Path) -> None:
             env_lines += [f"MOCK_MODE={mock_mode}", "MOCK_PROJECT_ROOT=."]
             os.environ["MOCK_MODE"] = mock_mode
 
+        models = _prompt_models(provider)
+
         os.environ["PROVIDER"] = provider
         env_path.write_text("\n".join(env_lines) + "\n")
         os.chmod(env_path, 0o600)
-        print(f"\n  ✔ Saved to {env_path}\n")
+        _ensure_gitignored(root)
+        print(f"\n  ✔ Credentials saved to {env_path}")
+        if models:
+            _persist_models(root, *models)
+            print(
+                f"  ✔ Models saved to {root / 'config.yaml'} "
+                f"({models[0]} plans / {models[1]} builds)"
+            )
+        print()
         print("  " + "─" * 42 + "\n")
 
     # ── Top-level choice ────────────────────────────────────────────────

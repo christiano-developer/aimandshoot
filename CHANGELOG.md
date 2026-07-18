@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Setup flows (wizard + `configure`) now ask which models to run — recommended pair, single-model
+  (cheapest / highest quality), or custom — and persist the choice to the project `config.yaml`.
 - Full Gemini API support (per ai.google.dev docs, 2026-07): `gemini-3.5-flash` +
   `gemini-3.1-pro-preview` with corrected pricing, `GEMINI_API_KEY` auth (GOOGLE_API_KEY still
   accepted), implicit-cache hit accounting (`cached_content_token_count` billed at the cached-read
@@ -23,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MIT license, contribution guide, CI workflow, and full package metadata (open-source readiness pass).
 
 ### Changed
+- Credentials are now **project-local**: setup writes `<root>/.env.aas` (chmod 600, auto-added to the
+  project `.gitignore`) instead of `~/.config/aimandshoot/.env`. Load precedence: real env >
+  `.env.aas` > `.env` (legacy) > global file (legacy read-only fallback). `.env.example` renamed to
+  `.env.aas.example`.
 - Package ported to a `src/` layout and reorganized into domain subpackages: `engine/`, `state/`,
   `providers/`, `prompts/`, `ui/`, `tools/`. Imports change accordingly (e.g.
   `aimandshoot.router` → `aimandshoot.providers.router`); an editable install is now required to

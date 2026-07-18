@@ -200,8 +200,9 @@ project-root/
 ## Configuration Hierarchy (later overrides earlier)
 
 1. Package-bundled `config.yaml` (fallback default)
-2. Project-level `config.yaml`
-3. `.env` / `~/.config/aimandshoot/.env` (provider credentials)
+2. Project-level `config.yaml` (wizard/configure write `architect_model`/`builder_model` here)
+3. Provider credentials: real env > `<root>/.env.aas` (canonical, written by configure/wizard,
+   auto-gitignored) > `<root>/.env` (legacy) > `~/.config/aimandshoot/.env` (legacy global, read-only)
 4. CLI arguments (override at invocation time)
 5. Opus-detected values (test_command, stack — from init)
 
