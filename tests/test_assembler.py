@@ -173,6 +173,19 @@ class TestConstraints:
         assert '<str_replace path="relative/path.ext"><old>' in c
         assert "code fences" in c
 
+    def test_response_template_documents_inner_tags(self):
+        """The three sections' inner tags must be shown — models omit
+        subplan_update/next_task/what_was_done when never told they exist."""
+        c = get_default_constraints("")
+        for tag in (
+            "<subplan_update>",
+            "<next_task>",
+            "<what_was_done>",
+            "<files_changed>",
+            "<decisions_locked>",
+        ):
+            assert tag in c, tag
+
     def test_file_op_syntax_survives_budget(self):
         """The syntax block must fit the constraints budget untruncated."""
         from aimandshoot.prompts.assembler import BUDGET_CONSTRAINTS, _estimate_tokens

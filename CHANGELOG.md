@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **A model omitting `<next_task>` no longer ends the project.** Plan advancement is now
+  checkbox-driven: on an approved turn without a `<subplan_update>`, the first open task of the
+  active phase is marked done (tasks run in order); without a `<next_task>`, the next open subplan
+  task becomes the current task, advancing `active_phase` across fully-checked phases (previously
+  `active_phase` was never advanced at all). The session completes only when every checkbox in
+  every phase is checked.
+- Prompts now document the full response template — the inner tags of all three sections
+  (`<subplan_update>`, `<next_task>`, `<what_was_done>`, `<files_changed>`, `<decisions_locked>`,
+  `<flag>`) were never shown, so live models omitted them, which stalled progress tracking and
+  (via the empty `next_task`) marked a 16-task project complete after turn 1.
+- A detected test command that is a shell comment (`# No automated tests…`) is treated as no test
+  command instead of executing as a silent no-op that reported "tests passed".
 - **Prompts never documented the file-operation syntax.** The orchestrator extracts
   `<write_file path="...">` / `<str_replace path="..."><old>…</old><new>…</new></str_replace>`
   blocks from `task_result`, but no prompt ever showed that shape — the scripted mock happens to

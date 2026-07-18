@@ -850,6 +850,12 @@ class Orchestrator:
 
         if parsed.plan_diff.subplan_update:
             self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
+        else:
+            # No subplan update from the model — tasks run in order and the
+            # human just approved this turn, so the first open box of the
+            # active phase is the task that was executed. Mark it done, or
+            # progress (and phase completion) would silently stall.
+            self._mark_first_open_task_done(active_phase)
 
         if parsed.plan_diff.master_plan_changed and parsed.plan_diff.master_plan_update:
             self.store.write_master_plan(parsed.plan_diff.master_plan_update)
@@ -857,7 +863,23 @@ class Orchestrator:
         if parsed.plan_diff.next_task:
             self.store.write_current_task(parsed.plan_diff.next_task)
         else:
-            self.store.clear_current_task()
+            # The model naming no next task does NOT mean the project is
+            # done — the subplan checkboxes are the source of truth.
+            nxt = self._next_open_task()
+            if nxt:
+                phase_n, task_block = nxt
+                if phase_n != active_phase:
+                    self.store.update_session(active_phase=phase_n)
+                self.store.write_current_task(
+                    f"Phase {phase_n} — next task from the subplan:\n\n"
+                    f"{task_block}\n\nComplete this task."
+                )
+                self.dashboard.print(
+                    "[dim]Model gave no next_task — derived the next open "
+                    "subplan task.[/dim]"
+                )
+            else:
+                self.store.clear_current_task()
 
         outcome_text = (
             f"Turn {turn}: {parsed.outcome_summary.what_was_done or 'completed'}\n\n"
@@ -937,6 +959,38 @@ class Orchestrator:
         boxes = re.findall(r"^\s*-\s+\[([x> ])\]", text, re.MULTILINE)
         return bool(boxes) and all(b == "x" for b in boxes)
 
+    def _mark_first_open_task_done(self, phase: int) -> None:
+        """Mark the first open ([ ] or [>]) checkbox of the phase as [x]."""
+        text = self.store.read_subplan(phase)
+        new_text, n = re.subn(
+            r"^([ \t]*-\s+)\[[ >]\]", r"\1[x]", text, count=1, flags=re.MULTILINE
+        )
+        if n:
+            self.store.write_subplan(phase, new_text)
+
+    def _next_open_task(self) -> Optional[tuple]:
+        """Return (phase, task_block) for the first open checkbox task at or
+        after the active phase — the task line plus its indented detail lines
+        up to the next checkbox or heading. None when every box is checked."""
+        active = self.store.read_session().get("active_phase") or 1
+        for phase in sorted(self.store.list_subplans()):
+            if phase < active:
+                continue
+            text = self.store.read_subplan(phase)
+            m = re.search(r"^[ \t]*-\s+\[[ >]\]\s+.+$", text, re.MULTILINE)
+            if not m:
+                continue
+            lines = text[m.start():].splitlines()
+            block = [lines[0]]
+            for line in lines[1:]:
+                if re.match(r"^[ \t]*-\s+\[[x> ]\]", line) or line.lstrip().startswith(
+                    "#"
+                ):
+                    break
+                block.append(line)
+            return phase, "\n".join(block).rstrip()
+        return None
+
     def _rollback_current_turn(self) -> None:
         try:
             rollback_last(self.store)
@@ -990,6 +1044,11 @@ class Orchestrator:
         )
         if tc_match:
             test_command = tc_match.group(1).strip()
+            # Models sometimes answer "no tests" as a shell comment
+            # ("# No automated tests…") — that would run as a silent no-op
+            # and report tests as passed. Treat it as no test command.
+            if test_command.startswith("#"):
+                test_command = ""
 
         # Only override config test_command if Opus detected one and
         # the user hasn't explicitly set one in config.yaml

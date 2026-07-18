@@ -339,7 +339,8 @@ class TestFinaliseTurnDevLogs:
 
     def test_finalise_writes_ai_log_block(self, tmp_path):
         orch = self._orchestrator(tmp_path)
-        orch.store.write_subplan(1, "# Phase 1: Core\n- [x] a\n- [ ] b\n")
+        # three tasks: auto-check marks 'b', 'c' keeps the phase incomplete
+        orch.store.write_subplan(1, "# Phase 1: Core\n- [x] a\n- [ ] b\n- [ ] c\n")
         orch.store.update_session(active_phase=1)
         orch._finalise_turn(
             3, "build widget", self._parsed(), tests_passed=True, decision="approve"

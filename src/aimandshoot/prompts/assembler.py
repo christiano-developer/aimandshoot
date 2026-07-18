@@ -48,7 +48,7 @@ BUDGET_MASTER_PLAN = 800
 BUDGET_SUBPLAN = 1200
 BUDGET_LAST_OUTCOME = 600
 BUDGET_CURRENT_TASK = 1800
-BUDGET_CONSTRAINTS = 400
+BUDGET_CONSTRAINTS = 650
 BUDGET_HUMAN_NOTE = 300
 BUDGET_PROJECT_CONTEXT = 200
 BUDGET_LOOKAHEAD = 150
@@ -79,7 +79,20 @@ def get_default_constraints(stack: str = "") -> str:
 - Write only to paths explicitly listed in the current task or approved by the orchestrator.
 - Do not modify any file under plans/ or .aimandshoot/ directly.
 - If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
-- Your response must contain exactly three XML sections: <task_result>, <plan_diff>, <outcome_summary>.
+- Respond with exactly three XML sections, in this structure:
+  <task_result>
+  explanation of the work, plus any file operation blocks
+  </task_result>
+  <plan_diff>
+  <subplan_update>the active phase's full task checklist, with the tasks you completed now marked "- [x]"</subplan_update>
+  <next_task>name and description of the next task to execute (omit ONLY when every task in every phase is checked)</next_task>
+  </plan_diff>
+  <outcome_summary>
+  <what_was_done>one-sentence summary of this turn</what_was_done>
+  <files_changed>comma-separated paths of the files you created or edited</files_changed>
+  <decisions_locked>design decisions future turns must respect (optional)</decisions_locked>
+  <flag>blocking ambiguity, only if you are blocked (optional)</flag>
+  </outcome_summary>
 - Do not include prose outside those three XML sections."""
 
     s = stack.lower()

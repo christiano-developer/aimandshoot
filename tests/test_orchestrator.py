@@ -62,6 +62,93 @@ class TestOutputBoost:
 
 
 # ======================================================================
+# Checkbox-driven plan advancement
+# ======================================================================
+
+PHASE_TWO_TASKS = "# Phase 1: Setup\n\n- [ ] Create `index.html`:\n  - header\n  - footer\n- [ ] Create `style.css`.\n"
+
+
+class TestPlanAdvancement:
+    def test_mark_first_open_task_done(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# P1\n\n- [x] done\n- [>] active\n- [ ] later\n")
+        orch._mark_first_open_task_done(1)
+        text = orch.store.read_subplan(1)
+        assert "- [x] active" in text
+        assert "- [ ] later" in text  # only the first open box flips
+
+    def test_next_open_task_includes_detail_lines(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, PHASE_TWO_TASKS)
+        phase, block = orch._next_open_task()
+        assert phase == 1
+        assert block.startswith("- [ ] Create `index.html`:")
+        assert "header" in block
+        assert "style.css" not in block  # stops at the next checkbox
+
+    def test_next_open_task_advances_past_checked_phase(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# P1\n\n- [x] a\n- [x] b\n")
+        orch.store.write_subplan(2, "# P2\n\n- [ ] first of phase two\n")
+        phase, block = orch._next_open_task()
+        assert phase == 2
+        assert "first of phase two" in block
+
+    def test_next_open_task_none_when_all_checked(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# P1\n\n- [x] a\n")
+        assert orch._next_open_task() is None
+
+    def test_finalise_without_plan_diff_keeps_session_alive(self, orch: Orchestrator):
+        """A model that omits subplan_update/next_task must not end the
+        project: the executed task gets checked off and the next open subplan
+        task becomes the current task."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, PHASE_TWO_TASKS)
+        orch.store.update_session(active_phase=1)
+        orch.store.write_current_task("Create index.html")
+        parsed = SimpleNamespace(
+            plan_diff=SimpleNamespace(
+                subplan_update=None,
+                master_plan_changed=False,
+                master_plan_update=None,
+                next_task=None,
+                raw="",
+            ),
+            outcome_summary=SimpleNamespace(
+                what_was_done="built the page",
+                files_changed=["index.html"],
+                decisions_locked=None,
+                flag="",
+            ),
+            has_flag=False,
+        )
+        orch._finalise_turn(1, "Create index.html", parsed)
+        assert "- [x] Create `index.html`:" in orch.store.read_subplan(1)
+        current = orch.store.read_current_task()
+        assert "style.css" in current  # derived next open task
+        assert current.strip()  # session must NOT look complete
+
+
+class TestInitTestCommandSanitised:
+    def test_comment_test_command_treated_as_empty(self, orch: Orchestrator):
+        orch.store.initialise()
+        response = (
+            "<task_result><stack>html</stack>"
+            "<test_command># No automated tests required.</test_command>"
+            "<master_plan># Plan</master_plan>"
+            "<subplans><phase number=\"1\"># P1\n- [ ] t</phase></subplans>"
+            "</task_result>"
+            "<plan_diff><master_plan_changed>true</master_plan_changed>"
+            "<next_task>t</next_task></plan_diff>"
+            "<outcome_summary><what_was_done>init</what_was_done>"
+            "<files_changed></files_changed></outcome_summary>"
+        )
+        orch._apply_init_plan(response)
+        assert orch.config.test_command == ""
+
+
+# ======================================================================
 # File-op extraction feedback
 # ======================================================================
 
