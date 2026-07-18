@@ -327,9 +327,9 @@ class TestEffortPresets:
         from aimandshoot.providers.router import effort_params
 
         assert effort_params("low") == {"max_tokens": 2048, "thinking_budget": None}
-        assert effort_params("medium") == {"max_tokens": 4096, "thinking_budget": None}
+        assert effort_params("medium") == {"max_tokens": 8192, "thinking_budget": None}
         high = effort_params("high")
-        assert high["max_tokens"] == 8192
+        assert high["max_tokens"] == 16384
         assert high["thinking_budget"] == 4096
         # thinking budget must stay under the output cap (API requirement)
         assert high["thinking_budget"] < high["max_tokens"]

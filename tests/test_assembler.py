@@ -164,6 +164,22 @@ class TestConstraints:
         c = get_default_constraints("")
         assert "docstring" in c
 
+    def test_file_op_syntax_documented(self):
+        """Every prompt must show the exact write_file/str_replace XML shape —
+        a live model has no other way to learn the extraction format."""
+        c = get_default_constraints("")
+        assert '<write_file path="relative/path.ext">' in c
+        assert "</write_file>" in c
+        assert '<str_replace path="relative/path.ext"><old>' in c
+        assert "code fences" in c
+
+    def test_file_op_syntax_survives_budget(self):
+        """The syntax block must fit the constraints budget untruncated."""
+        from aimandshoot.prompts.assembler import BUDGET_CONSTRAINTS, _estimate_tokens
+
+        c = get_default_constraints("javascript")
+        assert _estimate_tokens(c) < BUDGET_CONSTRAINTS
+
     def test_common_constraints_always_present(self):
         """All stacks must include the core agent rules."""
         for stack in ["Python", "TypeScript", "Go", "Rust", "Ruby", "Node"]:

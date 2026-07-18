@@ -18,8 +18,8 @@ opus_always_manual: true # Opus plan updates always require manual approval
 
 # Effort — how hard each model call works (also tunable live in the TUI):
 #   low    → 2048 output tokens
-#   medium → 4096 output tokens
-#   high   → 8192 output tokens + extended thinking
+#   medium → 8192 output tokens
+#   high   → 16384 output tokens + extended thinking
 effort: medium
 
 # Context depth — how many recent completed-turn records ride with each

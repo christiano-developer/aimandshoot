@@ -42,16 +42,16 @@ class TestTruncationDetection:
 
 class TestOutputBoost:
     def test_no_boost_uses_effort_preset(self, orch: Orchestrator):
-        assert orch._router_config().max_tokens == 4096  # medium preset
+        assert orch._router_config().max_tokens == 8192  # medium preset
 
     def test_boost_doubles_cap(self, orch: Orchestrator):
         orch._output_token_boost = 1
-        assert orch._router_config().max_tokens == 8192
-        orch._output_token_boost = 2
         assert orch._router_config().max_tokens == 16384
+        orch._output_token_boost = 2
+        assert orch._router_config().max_tokens == 32768
 
     def test_boost_respects_ceiling(self, orch: Orchestrator):
-        orch.config.effort = "high"  # base cap 8192
+        orch.config.effort = "high"  # base cap 16384
         orch._output_token_boost = 2
         assert orch._router_config().max_tokens == Orchestrator._OUTPUT_CAP_CEILING
 
@@ -59,6 +59,35 @@ class TestOutputBoost:
         orch.config.max_output_tokens = 2000
         orch._output_token_boost = 1
         assert orch._router_config().max_tokens == 4000
+
+
+# ======================================================================
+# File-op extraction feedback
+# ======================================================================
+
+
+class TestApplyFileChanges:
+    @staticmethod
+    def _parsed(raw: str):
+        return SimpleNamespace(task_result=SimpleNamespace(raw=raw))
+
+    def test_documented_write_file_syntax_is_extracted(self, orch: Orchestrator):
+        orch.store.initialise()  # audit log lives under .aimandshoot/
+        raw = (
+            "Creating the page.\n"
+            '<write_file path="index.html">\n<h1>hello</h1>\n</write_file>'
+        )
+        diffs = orch._apply_file_changes(1, self._parsed(raw))
+        assert len(diffs) == 1
+        assert (orch.config.root / "index.html").read_text() == "\n<h1>hello</h1>\n"
+
+    def test_blocked_write_is_reported_not_silent(self, orch: Orchestrator, caplog):
+        raw = '<write_file path="plans/master_plan.md">overwrite</write_file>'
+        with caplog.at_level("WARNING", logger="aimandshoot.engine.orchestrator"):
+            diffs = orch._apply_file_changes(1, self._parsed(raw))
+        assert diffs == []
+        assert not (orch.config.root / "plans" / "master_plan.md").exists()
+        assert any("rejected" in r.getMessage() for r in caplog.records)
 
 
 # ======================================================================

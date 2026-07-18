@@ -93,8 +93,10 @@ PROVIDER_MODELS: dict[str, dict[str, object]] = {
 # it (Anthropic `thinking`, Gemini `thinking_config`).
 EFFORT_PRESETS: dict[str, dict] = {
     "low": {"max_tokens": 2048, "thinking_budget": None},
-    "medium": {"max_tokens": 4096, "thinking_budget": None},
-    "high": {"max_tokens": 8192, "thinking_budget": 4096},
+    # A scaffolding turn (new files inline in task_result) routinely needs
+    # >4K output tokens — 4096 at medium caused live MAX_TOKENS truncations.
+    "medium": {"max_tokens": 8192, "thinking_budget": None},
+    "high": {"max_tokens": 16384, "thinking_budget": 4096},
 }
 
 

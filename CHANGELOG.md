@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Prompts never documented the file-operation syntax.** The orchestrator extracts
+  `<write_file path="...">` / `<str_replace path="..."><old>…</old><new>…</new></str_replace>`
+  blocks from `task_result`, but no prompt ever showed that shape — the scripted mock happens to
+  emit it, so live models (which invent their own format) produced full responses with zero
+  extractable file changes. The exact syntax is now spelled out in the constraints block of every
+  builder/replan prompt.
+- Blocked or failed file operations are no longer silently dropped — each rejection is printed to
+  the session transcript and logged with its reason.
+- A parsed response whose `task_result` yields no file operations now prints a warning and logs
+  the response head, instead of reporting "No file changes" with no explanation.
+- Effort output caps raised (medium 4096 → 8192, high 8192 → 16384; truncation-boost ceiling
+  32768): a scaffolding turn that writes new files inline routinely needs more than 4K output
+  tokens, which caused live MAX_TOKENS truncations even with thinking disabled.
 - **Gemini responses were silently truncated by default thinking.** Gemini models think by
   default and thought tokens count toward `max_output_tokens` — at effort low/medium the
   visible answer could be starved down to a truncated fragment that failed XML parsing on

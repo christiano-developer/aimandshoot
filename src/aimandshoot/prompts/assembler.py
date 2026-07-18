@@ -67,6 +67,14 @@ MIN_SECTION_TOKENS = 50
 def get_default_constraints(stack: str = "") -> str:
     """Return coding constraints tailored to the detected stack."""
     base = """\
+- File operations go inside <task_result>, in exactly this syntax (no markdown code fences around the blocks):
+  To create a new file:
+  <write_file path="relative/path.ext">
+  full file content
+  </write_file>
+  To edit an existing file:
+  <str_replace path="relative/path.ext"><old>exact text to replace</old><new>replacement text</new></str_replace>
+  The <old> text must appear exactly once in the file. File blocks in any other format are ignored.
 - Use str_replace for all edits to existing files. Never overwrite whole files.
 - Write only to paths explicitly listed in the current task or approved by the orchestrator.
 - Do not modify any file under plans/ or .aimandshoot/ directly.

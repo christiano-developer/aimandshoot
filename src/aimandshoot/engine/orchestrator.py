@@ -149,7 +149,7 @@ class Orchestrator:
         self._output_token_boost: int = 0
 
     #: Hard ceiling for the truncation-boosted output cap.
-    _OUTPUT_CAP_CEILING = 16384
+    _OUTPUT_CAP_CEILING = 32768
 
     def _router_config(self) -> RouterConfig:
         """Build a per-call RouterConfig from the live session config.
@@ -501,6 +501,19 @@ class Orchestrator:
         # Apply file changes
         self.dashboard.update_status(operation="applying file changes...")
         file_diffs = self._apply_file_changes(turn, parsed)
+        if not file_diffs and len(parsed.task_result.raw) > 500:
+            # A large task_result with nothing extracted usually means the
+            # model wrote files in some format the regexes don't match.
+            log.warning(
+                "No file ops extracted from a %d-char task_result — head: %s",
+                len(parsed.task_result.raw),
+                parsed.task_result.raw[:800],
+            )
+            self.dashboard.print(
+                "[yellow]task_result contained no <write_file>/<str_replace> "
+                "blocks — if files were expected, the model likely used the "
+                "wrong format (see log).[/yellow]"
+            )
 
         # Run tests
         test_result = None
@@ -769,6 +782,11 @@ class Orchestrator:
                         "action": "write",
                     },
                 )
+            elif not result.ok:
+                log.warning("write_file %s rejected: %s", path_str, result.error)
+                self.dashboard.print(
+                    f"[red]write_file {path_str} rejected: {result.error}[/red]"
+                )
 
         # str_replace blocks
         for match in re.finditer(
@@ -800,6 +818,11 @@ class Orchestrator:
                         "files": [path_str],
                         "action": "str_replace",
                     },
+                )
+            elif not result.ok:
+                log.warning("str_replace %s rejected: %s", path_str, result.error)
+                self.dashboard.print(
+                    f"[red]str_replace {path_str} rejected: {result.error}[/red]"
                 )
 
         return file_diffs
