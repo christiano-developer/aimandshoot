@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Live session config from the TUI: `/model architect|builder <id>` (validated against the
+  session provider, persisted to config.yaml), `/effort low|medium|high` (output cap +
+  extended thinking on high — Anthropic `thinking`, Gemini `thinking_config`),
+  `/auto on|off`, and `/context <0-5>` (how many recent completed-turn records ride with
+  each prompt as an uncached `recent_history` section). Changes apply from the next turn.
 - TUI redesigned as a two-pane workspace: left — scrollable session transcript
   (every event: turns, diffs stats, tests, decisions, notes) with an always-active
   prompt box (plain text = steering note, `/commands`, single-key decisions when

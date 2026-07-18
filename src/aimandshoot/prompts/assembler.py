@@ -52,6 +52,8 @@ BUDGET_CONSTRAINTS = 400
 BUDGET_HUMAN_NOTE = 300
 BUDGET_PROJECT_CONTEXT = 200
 BUDGET_LOOKAHEAD = 150
+# Older completed-turn records (context depth > 1) — on top of the soft total.
+BUDGET_RECENT_HISTORY = 500
 
 # Minimum section sizes — sections below this are kept whole, never truncated
 MIN_SECTION_TOKENS = 50
@@ -130,7 +132,12 @@ class AssemblerConfig:
     budget_human_note: int = BUDGET_HUMAN_NOTE
     budget_project_context: int = BUDGET_PROJECT_CONTEXT
     budget_lookahead: int = BUDGET_LOOKAHEAD
+    budget_recent_history: int = BUDGET_RECENT_HISTORY
     extra_constraints: str = ""  # appended to DEFAULT_CONSTRAINTS
+    # Context depth: how many recent completed-turn records ride with the
+    # prompt. 1 = just last_outcome (the default); N > 1 adds the N-1 records
+    # before it as a recent_history section in the dynamic (uncached) block.
+    recent_turns: int = 1
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +197,15 @@ def assemble_prompt(
     # Build lookahead (next 2-3 pending tasks from active subplan)
     lookahead_raw = _extract_lookahead(subplan_raw, current_task_raw)
 
+    # Build recent_history (context depth > 1): the N-1 completed-turn
+    # records BEFORE the newest one — last_outcome already carries the newest.
+    recent_history_raw = ""
+    if config.recent_turns > 1:
+        completed = store.read_completed().strip()
+        blocks = [b.strip() for b in completed.split("\n---\n") if b.strip()]
+        older = blocks[:-1][-(config.recent_turns - 1):]
+        recent_history_raw = "\n---\n".join(older)
+
     # Apply per-section token budgets
     truncated = []
 
@@ -212,6 +228,12 @@ def assemble_prompt(
     )
     if lo_cut:
         truncated.append("last_outcome")
+
+    recent_history, rh_cut = _truncate(
+        recent_history_raw, config.budget_recent_history, tail=True
+    )
+    if rh_cut:
+        truncated.append("recent_history")
 
     current_task, ct_cut = _truncate(current_task_raw, config.budget_current_task)
     if ct_cut:
@@ -252,18 +274,23 @@ def assemble_prompt(
     # Block 2 — stable within a phase (cached)
     subplan_text = _wrap("current_subplan", subplan)
 
-    # Dynamic — changes every turn (not cached)
+    # Dynamic — changes every turn (not cached). recent_history (older turns)
+    # precedes last_outcome so context reads oldest → newest.
+    dynamic_order = [
+        "recent_history",
+        "last_outcome",
+        "current_task",
+        "lookahead",
+        "human_note",
+    ]
     dynamic_sections = {
+        "recent_history": recent_history,
         "last_outcome": last_outcome,
         "current_task": current_task,
         "lookahead": lookahead,
         "human_note": human_note,
     }
-    dynamic_text = _render_sections(
-        "",
-        dynamic_sections,
-        order=["last_outcome", "current_task", "lookahead", "human_note"],
-    )
+    dynamic_text = _render_sections("", dynamic_sections, order=dynamic_order)
 
     # Full prompt text (for backwards compat and token counting)
     prompt_text = stable_text + "\n\n" + subplan_text + "\n\n" + dynamic_text
@@ -277,17 +304,14 @@ def assemble_prompt(
         if "current_task" not in truncated:
             truncated.append("current_task")
         dynamic_sections["current_task"] = current_task
-        dynamic_text = _render_sections(
-            "",
-            dynamic_sections,
-            order=["last_outcome", "current_task", "lookahead", "human_note"],
-        )
+        dynamic_text = _render_sections("", dynamic_sections, order=dynamic_order)
         prompt_text = stable_text + "\n\n" + subplan_text + "\n\n" + dynamic_text
 
     all_sections = {
         "project_context": project_context,
         "master_plan": master_plan,
         "current_subplan": subplan,
+        "recent_history": recent_history,
         "last_outcome": last_outcome,
         "current_task": current_task,
         "lookahead": lookahead,

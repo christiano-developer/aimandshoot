@@ -32,7 +32,13 @@ from .state.audit import (
 from .ui.dashboard import parse_plan_for_dashboard
 from .log import get_logger, setup_logging
 from .engine.orchestrator import Orchestrator, OrchestratorConfig
-from .providers.router import GEMINI_3_1_PRO, GEMINI_3_5_FLASH, OPUS, SONNET
+from .providers.router import (
+    GEMINI_3_1_PRO,
+    GEMINI_3_5_FLASH,
+    OPUS,
+    PROVIDER_MODELS,
+    SONNET,
+)
 from .state.plan_store import PlanStore
 from .state.snapshots import RollbackError, rollback_last, rollback_to
 
@@ -117,10 +123,17 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         whitelist=raw.get("whitelist", []),
         max_file_bytes=int(raw.get("max_file_bytes", 1_000_000)),
         max_retries=int(raw.get("max_retries", 3)),
-        max_output_tokens=int(raw.get("max_output_tokens", 4096)),
+        # None → the effort preset decides the output cap.
+        max_output_tokens=(
+            int(raw["max_output_tokens"])
+            if raw.get("max_output_tokens") is not None
+            else None
+        ),
         dashboard_enabled=raw.get("dashboard_enabled", True),
         architect_model=architect_model,
         builder_model=builder_model,
+        effort=str(raw.get("effort", "medium")),
+        context_depth=int(raw.get("context_depth", 1)),
     )
 
 
@@ -161,6 +174,7 @@ def cmd_start(args, root: Path) -> None:
     config = load_config(root, overrides)
     orch = Orchestrator(config)
     app = AimandshootApp()
+    app.set_session_config(config)  # live config panel edits mutate this object
 
     def run_orch():
         try:
@@ -279,26 +293,13 @@ def cmd_cost(args, root: Path) -> None:
     print(format_cost_report(sc))
 
 
-# Per-provider model menus for the setup flows. A session routes every call
-# through one provider, so the choices must stay within that provider's IDs.
-_MODEL_CHOICES: dict[str, dict[str, object]] = {
-    "anthropic": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
-    "vertex": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
-    "google": {
-        "architect": GEMINI_3_1_PRO,
-        "builder": GEMINI_3_5_FLASH,
-        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
-    },
-}
-
-
 def _prompt_models(provider: str) -> tuple[str, str] | None:
     """
     Ask which models to run as architect/builder for this provider.
     Returns (architect, builder), or None if cancelled or the provider has
     nothing to pick (mock).
     """
-    pair = _MODEL_CHOICES.get(provider)
+    pair = PROVIDER_MODELS.get(provider)
     if pair is None:
         return None
     rec_a, rec_b = str(pair["architect"]), str(pair["builder"])
@@ -902,6 +903,7 @@ def _run_with_tui(orch: "Orchestrator") -> None:
     from .ui.tui import AimandshootApp
 
     app = AimandshootApp()
+    app.set_session_config(orch.config)  # live config panel edits mutate this
 
     def run_orch():
         try:

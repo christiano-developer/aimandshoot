@@ -43,7 +43,14 @@ from ..ui.dashboard import Dashboard
 from ..log import get_logger
 from ..prompts.parser import ParseError, parse_response
 from ..state.plan_store import PlanStore
-from ..providers.router import OPUS, SONNET, RouterConfig, RouterError, call_model
+from ..providers.router import (
+    OPUS,
+    SONNET,
+    RouterConfig,
+    RouterError,
+    call_model,
+    effort_params,
+)
 from .sandbox import (
     InterruptChoice,
     handle_interrupt,
@@ -87,10 +94,12 @@ class OrchestratorConfig:
         whitelist: Optional[list] = None,
         max_file_bytes: int = 1_000_000,
         max_retries: int = 3,
-        max_output_tokens: int = 4096,
+        max_output_tokens: Optional[int] = None,
         dashboard_enabled: bool = True,
         architect_model: str = OPUS,
         builder_model: str = SONNET,
+        effort: str = "medium",
+        context_depth: int = 1,
     ):
         self.root = Path(root)
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -104,12 +113,18 @@ class OrchestratorConfig:
         self.whitelist = whitelist or []
         self.max_file_bytes = max_file_bytes
         self.max_retries = max_retries
+        # None → the effort preset decides the output cap; an explicit value
+        # (config.yaml max_output_tokens) overrides the preset.
         self.max_output_tokens = max_output_tokens
         self.dashboard_enabled = dashboard_enabled
         # Which model plans (architect) and which executes (builder).
         # Set both to the same model for single-model operation (e.g. Gemini).
         self.architect_model = architect_model
         self.builder_model = builder_model
+        # Live-tunable session knobs (the TUI config panel mutates these; the
+        # engine reads them fresh each turn, so changes apply next turn).
+        self.effort = effort
+        self.context_depth = context_depth
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +143,18 @@ class Orchestrator:
             enabled=config.dashboard_enabled,
         )
         self._files_written_this_turn: list[str] = []
+
+    def _router_config(self) -> RouterConfig:
+        """Build a per-call RouterConfig from the live session config.
+
+        The effort preset sets the output cap and thinking budget; an explicit
+        max_output_tokens in config.yaml overrides the preset's cap."""
+        params = effort_params(self.config.effort)
+        max_tokens = self.config.max_output_tokens or params["max_tokens"]
+        return RouterConfig(
+            max_tokens=max_tokens,
+            thinking_budget=params["thinking_budget"],
+        )
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -224,7 +251,7 @@ class Orchestrator:
             )
 
         try:
-            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            router_cfg = self._router_config()
             response = call_model(
                 prompt,
                 self.config.architect_model,
@@ -380,8 +407,9 @@ class Orchestrator:
 
         # Build prompt
         retry_ctx = build_retry_context(retry_status)
-        assembler_cfg = (
-            AssemblerConfig(extra_constraints=retry_ctx) if retry_ctx else None
+        assembler_cfg = AssemblerConfig(
+            extra_constraints=retry_ctx or "",
+            recent_turns=self.config.context_depth,
         )
         assembled = assemble_prompt(self.store, role="sonnet", config=assembler_cfg)
 
@@ -389,7 +417,7 @@ class Orchestrator:
 
         # Call model
         try:
-            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            router_cfg = self._router_config()
             response = call_model(
                 assembled.dynamic_text or assembled.text,
                 self.config.builder_model,
@@ -524,7 +552,7 @@ class Orchestrator:
         )
 
         try:
-            router_cfg = RouterConfig(max_tokens=self.config.max_output_tokens)
+            router_cfg = self._router_config()
             response = call_model(
                 assembled.text,
                 self.config.architect_model,

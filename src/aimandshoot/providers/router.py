@@ -67,6 +67,43 @@ GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
 
 VALID_MODELS = {SONNET, OPUS, GEMINI_3_5_FLASH, GEMINI_3_1_PRO}
 
+# Per-provider model menus: the recommended architect/builder pair and the
+# full set of valid IDs. A session routes every call through ONE provider,
+# so any model switch must stay within that provider's list.
+PROVIDER_MODELS: dict[str, dict[str, object]] = {
+    "anthropic": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
+    "vertex": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
+    "google": {
+        "architect": GEMINI_3_1_PRO,
+        "builder": GEMINI_3_5_FLASH,
+        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
+    },
+    "vertex-gemini": {
+        "architect": GEMINI_3_1_PRO,
+        "builder": GEMINI_3_5_FLASH,
+        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
+    },
+}
+
+# ---------------------------------------------------------------------------
+# Effort presets — how hard each model call works
+# ---------------------------------------------------------------------------
+
+# "high" additionally enables extended thinking where the provider supports
+# it (Anthropic `thinking`, Gemini `thinking_config`).
+EFFORT_PRESETS: dict[str, dict] = {
+    "low": {"max_tokens": 2048, "thinking_budget": None},
+    "medium": {"max_tokens": 4096, "thinking_budget": None},
+    "high": {"max_tokens": 8192, "thinking_budget": 4096},
+}
+
+
+def effort_params(effort: str) -> dict:
+    """Return {max_tokens, thinking_budget} for an effort preset.
+
+    Unknown values fall back to "medium"."""
+    return dict(EFFORT_PRESETS.get(effort, EFFORT_PRESETS["medium"]))
+
 # ---------------------------------------------------------------------------
 # Pricing (USD per million tokens)
 # ---------------------------------------------------------------------------
@@ -124,6 +161,10 @@ class RouterConfig:
     base_backoff: float = BASE_BACKOFF
     timeout: float = 120.0
     system_prompt: Optional[str] = None
+    # Extended-thinking token budget (effort "high"). None disables thinking.
+    # Anthropic: sent as thinking={"type": "enabled", "budget_tokens": N};
+    # Gemini: sent as thinking_config. Must be < max_tokens.
+    thinking_budget: Optional[int] = None
     # Prompt caching (Anthropic only).
     # List of text strings to mark as cached breakpoints, in order.
     # Each string is sent as a separate content block with cache_control.
@@ -234,6 +275,10 @@ def call_model(
                 }
                 if config.system_prompt:
                     genai_config_kwargs["system_instruction"] = config.system_prompt
+                if config.thinking_budget:
+                    genai_config_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_budget=config.thinking_budget
+                    )
 
                 response = client.models.generate_content(  # type: ignore
                     model=model,
@@ -332,6 +377,11 @@ def call_model(
                 }
                 if config.system_prompt:
                     kwargs["system"] = config.system_prompt
+                if config.thinking_budget:
+                    kwargs["thinking"] = {
+                        "type": "enabled",
+                        "budget_tokens": config.thinking_budget,
+                    }
                 # Enable cache headers for Anthropic provider
                 if resolved_provider == "anthropic" and effective_cached:
                     kwargs["extra_headers"] = {
@@ -581,6 +631,10 @@ def _build_content(dynamic_text: str, cached_blocks: Optional[list]) -> list | s
 def _extract_text(response) -> str:
     parts = []
     for block in response.content:
+        # Skip thinking/redacted-thinking blocks (extended thinking enabled);
+        # only text blocks carry the model's answer.
+        if getattr(block, "type", "text") != "text":
+            continue
         if hasattr(block, "text"):
             parts.append(block.text)
     return "\n".join(parts)

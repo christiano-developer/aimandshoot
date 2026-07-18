@@ -16,8 +16,18 @@ alert_threshold: 7.00
 approval_mode: manual # manual | auto
 opus_always_manual: true # Opus plan updates always require manual approval
 
-# Token limits
-max_output_tokens: 4096
+# Effort — how hard each model call works (also tunable live in the TUI):
+#   low    → 2048 output tokens
+#   medium → 4096 output tokens
+#   high   → 8192 output tokens + extended thinking
+effort: medium
+
+# Context depth — how many recent completed-turn records ride with each
+# prompt (1 = just the last outcome; also tunable live in the TUI).
+context_depth: 1
+
+# Token limits — uncomment to override the effort preset's output cap.
+# max_output_tokens: 4096
 
 # Test runner
 test_command: "python -m pytest tests/ -x -q"

@@ -302,3 +302,62 @@ class TestOpusReplanPrompt:
         result = assemble_opus_replan_prompt(seeded_store, trigger="human_replan")
         assert result.role == "opus"
         assert "Architect" in result.text
+
+
+# ---------------------------------------------------------------------------
+# recent_history — context depth > 1 pulls older completed-turn records
+# ---------------------------------------------------------------------------
+
+
+class TestRecentHistory:
+    def _seed_turns(self, store, n):
+        for i in range(1, n + 1):
+            store.append_completed(f"Turn {i}: did thing {i}")
+
+    def test_default_depth_has_no_recent_history(self, seeded_store):
+        self._seed_turns(seeded_store, 4)
+        result = assemble_prompt(seeded_store, role="sonnet")
+        assert "<recent_history>" not in result.text
+        # newest record still rides along as last_outcome
+        assert "Turn 4" in result.text
+
+    def test_depth_three_includes_two_older_records(self, seeded_store):
+        self._seed_turns(seeded_store, 4)
+        cfg = AssemblerConfig(recent_turns=3)
+        result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
+        assert "<recent_history>" in result.text
+        # depth 3 = last_outcome (turn 4) + two records before it
+        assert "Turn 2" in result.text and "Turn 3" in result.text
+        assert "Turn 1" not in result.text
+        # the newest record must not be duplicated into recent_history
+        history = result.text.split("<recent_history>")[1].split(
+            "</recent_history>"
+        )[0]
+        assert "Turn 4" not in history
+
+    def test_depth_larger_than_available_takes_all_older(self, seeded_store):
+        self._seed_turns(seeded_store, 2)
+        cfg = AssemblerConfig(recent_turns=5)
+        result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
+        assert "Turn 1" in result.text
+
+    def test_zero_depth_behaves_like_default(self, seeded_store):
+        self._seed_turns(seeded_store, 3)
+        cfg = AssemblerConfig(recent_turns=0)
+        result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
+        assert "<recent_history>" not in result.text
+
+    def test_recent_history_stays_out_of_cached_blocks(self, seeded_store):
+        self._seed_turns(seeded_store, 4)
+        cfg = AssemblerConfig(recent_turns=3)
+        result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
+        for block in result.cached_blocks:
+            assert "<recent_history>" not in block
+        assert "<recent_history>" in result.dynamic_text
+
+    def test_recent_history_respects_budget(self, seeded_store):
+        for i in range(1, 4):
+            seeded_store.append_completed(f"Turn {i}: " + ("x" * 4000))
+        cfg = AssemblerConfig(recent_turns=3, budget_recent_history=100)
+        result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
+        assert "recent_history" in result.truncated_sections

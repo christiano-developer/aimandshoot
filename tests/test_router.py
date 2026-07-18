@@ -315,3 +315,165 @@ class TestGeminiCostCalculation:
             GEMINI_3_5_FLASH, 1_500, 2_000, cache_read_tokens=4_500
         )
         assert warm < cold
+
+
+# ======================================================================
+# Effort presets + extended-thinking wiring
+# ======================================================================
+
+
+class TestEffortPresets:
+    def test_presets(self):
+        from aimandshoot.providers.router import effort_params
+
+        assert effort_params("low") == {"max_tokens": 2048, "thinking_budget": None}
+        assert effort_params("medium") == {"max_tokens": 4096, "thinking_budget": None}
+        high = effort_params("high")
+        assert high["max_tokens"] == 8192
+        assert high["thinking_budget"] == 4096
+        # thinking budget must stay under the output cap (API requirement)
+        assert high["thinking_budget"] < high["max_tokens"]
+
+    def test_unknown_falls_back_to_medium(self):
+        from aimandshoot.providers.router import effort_params
+
+        assert effort_params("turbo") == effort_params("medium")
+
+    def test_returns_a_copy(self):
+        from aimandshoot.providers.router import EFFORT_PRESETS, effort_params
+
+        params = effort_params("low")
+        params["max_tokens"] = 1
+        assert EFFORT_PRESETS["low"]["max_tokens"] == 2048
+
+    def test_router_config_default_no_thinking(self):
+        assert RouterConfig().thinking_budget is None
+
+
+def _fake_anthropic_client():
+    from types import SimpleNamespace
+
+    client = MagicMock()
+    client.messages.create.return_value = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="ok")],
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=5,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=0,
+        ),
+        stop_reason="end_turn",
+    )
+    return client
+
+
+class TestThinkingWiring:
+    def test_anthropic_thinking_kwarg_sent_when_budgeted(self):
+        from aimandshoot.providers.router import call_model
+
+        client = _fake_anthropic_client()
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model(
+                "prompt",
+                SONNET,
+                config=RouterConfig(max_tokens=8192, thinking_budget=4096),
+                provider="anthropic",
+            )
+        kwargs = client.messages.create.call_args.kwargs
+        assert kwargs["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+        assert kwargs["max_tokens"] == 8192
+
+    def test_anthropic_no_thinking_kwarg_by_default(self):
+        from aimandshoot.providers.router import call_model
+
+        client = _fake_anthropic_client()
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("prompt", SONNET, provider="anthropic")
+        assert "thinking" not in client.messages.create.call_args.kwargs
+
+    def test_anthropic_thinking_blocks_excluded_from_text(self):
+        from types import SimpleNamespace
+
+        from aimandshoot.providers.router import call_model
+
+        client = _fake_anthropic_client()
+        client.messages.create.return_value.content = [
+            SimpleNamespace(type="thinking", thinking="internal reasoning"),
+            SimpleNamespace(type="text", text="the answer"),
+        ]
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            resp = call_model(
+                "prompt",
+                SONNET,
+                config=RouterConfig(thinking_budget=1024),
+                provider="anthropic",
+            )
+        assert resp.text == "the answer"
+
+    def test_gemini_thinking_config_sent_when_budgeted(self, monkeypatch):
+        import sys
+        import types as pytypes
+        from types import SimpleNamespace
+
+        from aimandshoot.providers.router import call_model
+
+        captured: dict = {}
+
+        def _generate_content_config(**kw):
+            captured.update(kw)
+            return SimpleNamespace(**kw)
+
+        fake_genai = pytypes.ModuleType("google.genai")
+        fake_genai.types = SimpleNamespace(
+            GenerateContentConfig=_generate_content_config,
+            ThinkingConfig=lambda **kw: ("thinking_config", kw),
+        )
+        fake_google = pytypes.ModuleType("google")
+        fake_google.genai = fake_genai
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+        client = MagicMock()
+        client.models.generate_content.return_value = SimpleNamespace(
+            text="ok",
+            candidates=[],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=10,
+                candidates_token_count=5,
+                cached_content_token_count=0,
+            ),
+        )
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model(
+                "prompt",
+                GEMINI_3_5_FLASH,
+                config=RouterConfig(max_tokens=8192, thinking_budget=4096),
+                provider="google",
+            )
+        assert captured["thinking_config"] == (
+            "thinking_config",
+            {"thinking_budget": 4096},
+        )
+        assert captured["max_output_tokens"] == 8192
+
+
+# ======================================================================
+# Provider model menus
+# ======================================================================
+
+
+class TestProviderModels:
+    def test_every_menu_id_is_valid(self):
+        from aimandshoot.providers.router import PROVIDER_MODELS
+
+        for provider, menu in PROVIDER_MODELS.items():
+            for model_id in menu["all"]:
+                assert model_id in VALID_MODELS, (provider, model_id)
+            assert menu["architect"] in menu["all"]
+            assert menu["builder"] in menu["all"]
+
+    def test_gemini_menu_stays_within_provider(self):
+        from aimandshoot.providers.router import PROVIDER_MODELS
+
+        assert OPUS not in PROVIDER_MODELS["google"]["all"]
+        assert GEMINI_3_1_PRO not in PROVIDER_MODELS["anthropic"]["all"]

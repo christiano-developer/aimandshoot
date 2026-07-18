@@ -108,6 +108,13 @@ HELP_MARKUP = "\n".join(
         "  [cyan]/pause[/cyan]         pause the session",
         "  [cyan]/help[/cyan]          list commands in the transcript",
         "",
+        "[bold]Session config (applies next turn)[/bold]",
+        "",
+        "  [cyan]/model architect|builder <id>[/cyan]  switch a model",
+        "  [cyan]/effort low|medium|high[/cyan]        output + thinking budget",
+        "  [cyan]/auto on|off[/cyan]                   auto-approve when tests pass",
+        "  [cyan]/context <0-5>[/cyan]                 recent turns sent per prompt",
+        "",
         "[bold]Scrolling[/bold]",
         "",
         "  PgUp/PgDn or the mouse wheel scroll the transcript.",
@@ -343,6 +350,10 @@ class AimandshootApp(App):
             ("/skip", "Skip current task"),
             ("/rollback", "Rollback last turn"),
             ("/pause", "Pause session"),
+            ("/model ", "Switch model: architect|builder <id>"),
+            ("/effort ", "Set effort: low|medium|high"),
+            ("/auto ", "Autonomy: on|off"),
+            ("/context ", "Context depth: 0-5 recent turns"),
             ("/help", "Show available commands"),
         ]
 
@@ -688,9 +699,7 @@ class AimandshootApp(App):
             return
 
         if text.startswith("/"):
-            store = self._get_store()
-            if store:
-                self._handle_slash_command(text, store)
+            self._handle_slash_command(text, self._get_store())
             event.input.clear()
             return
 
@@ -709,6 +718,15 @@ class AimandshootApp(App):
         cmd_parts = note.split(" ", 1)
         cmd = cmd_parts[0].lower()
         args = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+
+        # Session-config commands need no plan store.
+        if cmd in ("/model", "/effort", "/auto", "/context"):
+            self._handle_config_command(cmd, args)
+            return
+
+        if store is None:
+            self.transcript("  [red]✖ no session found in this directory[/red]")
+            return
 
         if cmd == "/do":
             if args:
@@ -750,6 +768,88 @@ class AimandshootApp(App):
         elif cmd == "/help":
             help_text = "  ".join(c[0].strip() for c in self._commands)
             self.transcript(f"  [dim]commands: {help_text}[/dim]")
+
+    def _handle_config_command(self, cmd: str, args: str) -> None:
+        """Mutate the live session config. The engine reads config fresh each
+        turn, so changes apply from the next turn onward."""
+        cfg = self._session_config
+        if cfg is None:
+            self.transcript("  [red]✖ no session config attached[/red]")
+            return
+
+        if cmd == "/model":
+            parts = args.split(None, 1)
+            if len(parts) != 2 or parts[0] not in ("architect", "builder"):
+                self.transcript(
+                    "  [red]✖ usage: /model architect|builder <model-id>[/red]"
+                )
+                return
+            role, model_id = parts[0], parts[1].strip()
+            from ..providers.router import PROVIDER_MODELS, _resolve_provider
+
+            try:
+                provider = _resolve_provider(None)
+            except Exception:
+                provider = None
+            allowed = PROVIDER_MODELS.get(provider or "", {}).get("all")
+            if allowed and model_id not in allowed:
+                self.transcript(
+                    f"  [red]✖ '{escape(model_id)}' is not valid for provider "
+                    f"'{provider}'. Choose from: {', '.join(allowed)}[/red]"
+                )
+                return
+            setattr(cfg, f"{role}_model", model_id)
+            self._persist_model_choice(cfg)
+            self.transcript(
+                f"  [cyan]⚙ {role} model → {escape(model_id)}[/cyan] "
+                f"[dim](applies next turn)[/dim]"
+            )
+
+        elif cmd == "/effort":
+            value = args.lower()
+            if value not in ("low", "medium", "high"):
+                self.transcript("  [red]✖ usage: /effort low|medium|high[/red]")
+                return
+            cfg.effort = value
+            self.transcript(
+                f"  [cyan]⚙ effort → {value}[/cyan] [dim](applies next turn)[/dim]"
+            )
+
+        elif cmd == "/auto":
+            value = args.lower()
+            if value not in ("on", "off"):
+                self.transcript("  [red]✖ usage: /auto on|off[/red]")
+                return
+            cfg.approval_mode = "auto" if value == "on" else "manual"
+            self.transcript(
+                f"  [cyan]⚙ autonomy → {cfg.approval_mode}[/cyan] "
+                f"[dim](applies next turn)[/dim]"
+            )
+
+        elif cmd == "/context":
+            try:
+                depth = int(args)
+            except ValueError:
+                depth = -1
+            if not 0 <= depth <= 5:
+                self.transcript("  [red]✖ usage: /context <0-5>[/red]")
+                return
+            cfg.context_depth = depth
+            self.transcript(
+                f"  [cyan]⚙ context depth → {depth} recent turn(s)[/cyan] "
+                f"[dim](applies next turn)[/dim]"
+            )
+
+        self._render_config()
+
+    def _persist_model_choice(self, cfg) -> None:
+        """Write the switched models through to the project config.yaml."""
+        try:
+            from ..cli import _persist_models
+
+            _persist_models(cfg.root, cfg.architect_model, cfg.builder_model)
+        except Exception:
+            pass  # persistence is best-effort; the live session already changed
 
     # ------------------------------------------------------------------
     # Lifecycle

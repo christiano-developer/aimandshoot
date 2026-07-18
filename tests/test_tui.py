@@ -448,3 +448,111 @@ def test_render_diffs_markup_colorizes_and_escapes():
     assert "modified" in markup and "new file" in markup
     # Markup-like sequences in code must be escaped, not parsed as tags
     assert r"\[red]" in markup and r"\[blue]" in markup
+
+
+# ---------------------------------------------------------------------------
+# Live session-config commands
+# ---------------------------------------------------------------------------
+
+
+class _Cfg:
+    """Stand-in for OrchestratorConfig with the live-tunable fields.
+
+    root must be a throwaway directory — the /model command persists the
+    choice to <root>/config.yaml."""
+
+    def __init__(self, root):
+        self.root = root
+        self.architect_model = "claude-opus-4-6"
+        self.builder_model = "claude-sonnet-4-6"
+        self.approval_mode = "manual"
+        self.effort = "medium"
+        self.context_depth = 1
+
+
+async def _type_command(pilot, text):
+    for ch in text:
+        await pilot.press("space" if ch == " " else ch)
+    await pilot.press("enter")
+
+
+def test_effort_command_mutates_config(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _Cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            await _type_command(pilot, "/effort high")
+            assert cfg.effort == "high"
+            panel = str(app.query_one("#config-panel").render())
+            assert "high" in panel
+
+    run(inner())
+
+
+def test_effort_command_rejects_invalid(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _Cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            await _type_command(pilot, "/effort turbo")
+            assert cfg.effort == "medium"  # unchanged
+
+    run(inner())
+
+
+def test_auto_command_toggles_approval_mode(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _Cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            await _type_command(pilot, "/auto on")
+            assert cfg.approval_mode == "auto"
+            await _type_command(pilot, "/auto off")
+            assert cfg.approval_mode == "manual"
+
+    run(inner())
+
+
+def test_context_command_sets_depth_within_bounds(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _Cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            await _type_command(pilot, "/context 3")
+            assert cfg.context_depth == 3
+            await _type_command(pilot, "/context 9")
+            assert cfg.context_depth == 3  # out of range → unchanged
+
+    run(inner())
+
+
+def test_model_command_validates_against_provider(monkeypatch, tmp_path):
+    async def inner():
+        monkeypatch.setenv("PROVIDER", "anthropic")
+        app = AimandshootApp()
+        cfg = _Cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            # A Gemini ID is invalid while the session provider is anthropic.
+            await _type_command(pilot, "/model builder gemini-3.5-flash")
+            assert cfg.builder_model == "claude-sonnet-4-6"
+            await _type_command(pilot, "/model builder claude-opus-4-6")
+            assert cfg.builder_model == "claude-opus-4-6"
+
+    run(inner())
+
+
+def test_config_command_without_config_reports_error():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            await _type_command(pilot, "/effort high")  # no config attached
+            # must not crash; transcript carries the error
+            log = app.query_one("#transcript", RichLog)
+            assert len(log.lines) > 0
+
+    run(inner())
