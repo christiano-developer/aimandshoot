@@ -274,3 +274,98 @@ class TestAuditLog:
         event = plan_store.read_audit()[0]
         assert "ts" in event
         assert event["ts"].endswith("+00:00") or "T" in event["ts"]
+
+
+# ---------------------------------------------------------------------------
+# Target-project development logs (AGENTS.md / AI_LOG.md)
+# ---------------------------------------------------------------------------
+
+
+class TestTargetDevLogs:
+    def test_ai_log_seeded_with_header_on_first_write(self, plan_store: PlanStore):
+        plan_store.append_ai_log("## Turn 0001 — setup\n**Outcome:** did setup")
+        text = (plan_store.root / "AI_LOG.md").read_text()
+        assert text.startswith("# AI_LOG.md")
+        assert "Turn 0001" in text
+
+    def test_ai_log_newest_first(self, plan_store: PlanStore):
+        plan_store.append_ai_log("## Turn 0001 — first")
+        plan_store.append_ai_log("## Turn 0002 — second")
+        text = (plan_store.root / "AI_LOG.md").read_text()
+        assert text.index("Turn 0002") < text.index("Turn 0001")
+        # header written exactly once
+        assert text.count("# AI_LOG.md") == 1
+
+    def test_agents_milestones_newest_first(self, plan_store: PlanStore):
+        plan_store.append_agents_milestone("- **2026-07-18 — Phase 1 complete.**")
+        plan_store.append_agents_milestone("- **2026-07-19 — Phase 2 complete.**")
+        text = (plan_store.root / "AGENTS.md").read_text()
+        assert text.startswith("# AGENTS.md")
+        assert text.index("Phase 2") < text.index("Phase 1")
+
+    def test_logs_are_independent_files(self, plan_store: PlanStore):
+        plan_store.append_ai_log("## Turn 0001 — x")
+        assert not (plan_store.root / "AGENTS.md").exists()
+
+
+class TestFinaliseTurnDevLogs:
+    def _orchestrator(self, tmp_path):
+        from aimandshoot.engine.orchestrator import Orchestrator, OrchestratorConfig
+
+        cfg = OrchestratorConfig(root=tmp_path, dashboard_enabled=False)
+        orch = Orchestrator(cfg)
+        orch.store.initialise()
+        return orch
+
+    def _parsed(self, subplan_update=""):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            plan_diff=SimpleNamespace(
+                subplan_update=subplan_update,
+                master_plan_changed=False,
+                master_plan_update="",
+                next_task="next thing",
+                raw="",
+            ),
+            outcome_summary=SimpleNamespace(
+                what_was_done="implemented the widget",
+                files_changed=["widget.py"],
+                decisions_locked="use dataclasses",
+                flag="",
+            ),
+            has_flag=False,
+        )
+
+    def test_finalise_writes_ai_log_block(self, tmp_path):
+        orch = self._orchestrator(tmp_path)
+        orch.store.write_subplan(1, "# Phase 1: Core\n- [x] a\n- [ ] b\n")
+        orch.store.update_session(active_phase=1)
+        orch._finalise_turn(
+            3, "build widget", self._parsed(), tests_passed=True, decision="approve"
+        )
+        text = (tmp_path / "AI_LOG.md").read_text()
+        assert "Turn 0003" in text and "build widget" in text
+        assert "implemented the widget" in text
+        assert "tests passed" in text
+        assert "approve" in text
+        # phase not complete → no milestone yet
+        assert not (tmp_path / "AGENTS.md").exists()
+
+    def test_phase_completion_adds_agents_milestone(self, tmp_path):
+        orch = self._orchestrator(tmp_path)
+        orch.store.write_subplan(1, "# Phase 1: Core\n- [x] a\n- [>] b\n")
+        orch.store.update_session(active_phase=1)
+        # this turn's plan diff marks the last task complete
+        parsed = self._parsed(subplan_update="# Phase 1: Core\n- [x] a\n- [x] b\n")
+        orch._finalise_turn(4, "task b", parsed, tests_passed=True)
+        agents = (tmp_path / "AGENTS.md").read_text()
+        assert "Phase 1: Core complete." in agents
+        assert "turn 4" in agents
+
+    def test_already_complete_phase_adds_no_duplicate_milestone(self, tmp_path):
+        orch = self._orchestrator(tmp_path)
+        orch.store.write_subplan(1, "# Phase 1: Core\n- [x] a\n- [x] b\n")
+        orch.store.update_session(active_phase=1)
+        orch._finalise_turn(5, "extra", self._parsed(), tests_passed=None)
+        assert not (tmp_path / "AGENTS.md").exists()

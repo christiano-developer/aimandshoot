@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -500,7 +501,10 @@ class Orchestrator:
         self.dashboard.start()
 
         if approval.decision == Decision.APPROVE:
-            self._finalise_turn(turn, task_name, parsed)
+            self._finalise_turn(
+                turn, task_name, parsed,
+                tests_passed=tests_passed, decision="approve",
+            )
             return True
 
         elif approval.decision == Decision.REJECT:
@@ -518,7 +522,10 @@ class Orchestrator:
             if approval.edited_files:
                 for path_str, content in approval.edited_files.items():
                     self._write_file_direct(turn, path_str, content)
-            self._finalise_turn(turn, task_name, parsed)
+            self._finalise_turn(
+                turn, task_name, parsed,
+                tests_passed=tests_passed, decision="edit (human-modified files)",
+            )
             return True
 
         elif approval.decision == Decision.PAUSE:
@@ -750,8 +757,16 @@ class Orchestrator:
     # Turn finalisation
     # ------------------------------------------------------------------
 
-    def _finalise_turn(self, turn: int, task_name: str, parsed) -> None:
+    def _finalise_turn(
+        self,
+        turn: int,
+        task_name: str,
+        parsed,
+        tests_passed: Optional[bool] = None,
+        decision: str = "approve",
+    ) -> None:
         active_phase = self.store.read_session().get("active_phase", 1)
+        phase_was_complete = self._phase_tasks_complete(active_phase)
 
         if parsed.plan_diff.subplan_update:
             self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
@@ -774,6 +789,12 @@ class Orchestrator:
         self.store.clear_human_note()
         reset_retry(self.store, task_name)
 
+        # Target-project development logs (human-readable, newest first).
+        self._write_dev_logs(
+            turn, task_name, parsed, tests_passed, decision,
+            active_phase, phase_was_complete,
+        )
+
         self.store.append_audit(
             "turn_complete",
             {
@@ -787,6 +808,54 @@ class Orchestrator:
             self.dashboard.print(
                 f"[yellow]Flag: {parsed.outcome_summary.flag}[/yellow]"
             )
+
+    def _write_dev_logs(
+        self,
+        turn: int,
+        task_name: str,
+        parsed,
+        tests_passed: Optional[bool],
+        decision: str,
+        active_phase: int,
+        phase_was_complete: bool,
+    ) -> None:
+        """Maintain AGENTS.md / AI_LOG.md in the target project: one AI_LOG
+        block per approved turn, one AGENTS milestone when a phase completes.
+        Best-effort — a log failure must never fail the turn."""
+        try:
+            today = time.strftime("%Y-%m-%d")
+            tests_desc = {True: "tests passed", False: "tests FAILED"}.get(
+                tests_passed, "no tests run"
+            )
+            files = ", ".join(parsed.outcome_summary.files_changed) or "none"
+            block = "\n".join(
+                [
+                    f"## {today} — Turn {turn:04d}: {task_name}",
+                    f"**Outcome:** {parsed.outcome_summary.what_was_done or 'completed'}",
+                    f"**Files:** {files}",
+                    f"**Verification:** {tests_desc}",
+                    f"**Decisions locked:** {parsed.outcome_summary.decisions_locked or 'none'}",
+                    f"**Human decision:** {decision}",
+                ]
+            )
+            self.store.append_ai_log(block)
+
+            if not phase_was_complete and self._phase_tasks_complete(active_phase):
+                subplan = self.store.read_subplan(active_phase)
+                m = re.search(r"^#{1,3}\s+(.+)$", subplan, re.MULTILINE)
+                title = m.group(1).strip() if m else f"Phase {active_phase}"
+                self.store.append_agents_milestone(
+                    f"- **{today} — {title} complete.** All phase tasks shipped"
+                    f" (through turn {turn})."
+                )
+        except Exception:
+            log.exception("failed to write target-project dev logs")
+
+    def _phase_tasks_complete(self, phase: int) -> bool:
+        """True when the phase subplan has tasks and every checkbox is [x]."""
+        text = self.store.read_subplan(phase)
+        boxes = re.findall(r"^\s*-\s+\[([x> ])\]", text, re.MULTILINE)
+        return bool(boxes) and all(b == "x" for b in boxes)
 
     def _rollback_current_turn(self) -> None:
         try:

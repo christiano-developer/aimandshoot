@@ -43,6 +43,25 @@ SESSION_FILE = META_DIR / "session.json"
 AUDIT_FILE = META_DIR / "audit.jsonl"
 HUMAN_NOTE_FILE = PLANS_DIR / "human_note.md"
 
+# Human-readable development logs the agent maintains in the TARGET project
+# (newest entries first). Blacklisted from model writes like the plan store.
+AGENTS_LOG_FILE = Path("AGENTS.md")
+AI_LOG_FILE = Path("AI_LOG.md")
+
+_LOG_SEPARATOR = "\n---\n"
+
+_AGENTS_LOG_HEADER = (
+    "# AGENTS.md — Development Milestones\n\n"
+    "> One dated line per shipped feat, newest first. Maintained by\n"
+    "> aimandshoot; the per-turn record lives in AI_LOG.md."
+)
+
+_AI_LOG_HEADER = (
+    "# AI_LOG.md — AI Development Log\n\n"
+    "> One block per approved turn — outcome, files, verification — newest\n"
+    "> first. Maintained by aimandshoot; milestones live in AGENTS.md."
+)
+
 
 # ---------------------------------------------------------------------------
 # PlanStore
@@ -463,6 +482,33 @@ class PlanStore:
         """Return the text of outcomes/turn_NNNN.md, or '' if missing."""
         rel = OUTCOMES_DIR / f"turn_{turn:04d}.md"
         return self._read_text(rel)
+
+    # ------------------------------------------------------------------
+    # Target-project development logs (AGENTS.md / AI_LOG.md)
+    # ------------------------------------------------------------------
+
+    def append_ai_log(self, block: str) -> None:
+        """Insert a turn block at the TOP of <root>/AI_LOG.md (newest first)."""
+        self._prepend_log(AI_LOG_FILE, _AI_LOG_HEADER, block)
+
+    def append_agents_milestone(self, line: str) -> None:
+        """Insert a milestone line at the TOP of <root>/AGENTS.md (newest first)."""
+        self._prepend_log(AGENTS_LOG_FILE, _AGENTS_LOG_HEADER, line)
+
+    def _prepend_log(self, rel: Path, header: str, entry: str) -> None:
+        """Newest-first log file: header, '---' separator, then entries.
+
+        The file is small and rewritten whole; the store lock serialises
+        concurrent writers within this process."""
+        with self._lock:
+            existing = self._read_text(rel)
+            head, sep, body = existing.partition(_LOG_SEPARATOR)
+            if not sep:  # missing or unrecognised → (re)seed the header
+                head, body = header, existing.strip()
+            new_body = entry.rstrip()
+            if body.strip():
+                new_body += "\n\n" + body.strip()
+            self._write_text(rel, head.rstrip() + _LOG_SEPARATOR + "\n" + new_body + "\n")
 
     # ------------------------------------------------------------------
     # Internal helpers

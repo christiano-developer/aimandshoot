@@ -281,3 +281,29 @@ class TestListFiles:
         assert result.ok
         assert "main.py" in result.output
         assert "util.py" in result.output
+
+
+class TestDevLogBlacklist:
+    """AGENTS.md / AI_LOG.md are agent state — the model must not write them.
+
+    Uses the DEFAULT_BLACKLIST (no explicit override), matching how the
+    orchestrator builds its ToolConfig."""
+
+    def _config(self, tmp_project):
+        return ToolConfig(root=tmp_project)
+
+    def test_agents_md_write_blocked(self, tmp_project):
+        cfg = self._config(tmp_project)
+        err = whitelist_check(cfg, cfg.root / "AGENTS.md")
+        assert err is not None and "blacklist" in err
+
+    def test_ai_log_md_write_blocked(self, tmp_project):
+        cfg = self._config(tmp_project)
+        err = whitelist_check(cfg, cfg.root / "AI_LOG.md")
+        assert err is not None and "blacklist" in err
+
+    def test_nested_same_name_still_allowed(self, tmp_project):
+        # Only the root-level log files are agent state.
+        cfg = self._config(tmp_project)
+        err = whitelist_check(cfg, cfg.root / "docs" / "AGENTS.md")
+        assert err is None

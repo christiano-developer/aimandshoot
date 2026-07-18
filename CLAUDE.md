@@ -171,8 +171,15 @@ project-root/
 ├── .aimandshoot/
 │   ├── session.json         # Session state: turn, cost, retry counts
 │   └── audit.jsonl          # Append-only event log (every model call, file write)
+├── AGENTS.md                # Agent-maintained milestone log (one line per completed phase)
+├── AI_LOG.md                # Agent-maintained per-turn log (outcome/files/verification, newest first)
+├── .env.aas                 # Provider credentials (written by configure/wizard, gitignored)
 └── config.yaml              # User-configurable settings
 ```
+
+> The target-project `AGENTS.md`/`AI_LOG.md` mirror this repo's own dev-log discipline — the
+> orchestrator writes them on turn approval (`_write_dev_logs`); they are **not** yet fed back into
+> prompts (deferred design discussion) and are blacklisted from model writes.
 
 ## Data Flow (One Turn)
 
@@ -183,7 +190,8 @@ project-root/
 5. `_apply_file_changes()` regex-extracts `<write_file>` / `<str_replace>` from task_result, applies via tools
 6. `run_tests()` runs the target project's test suite if files were written
 7. `request_approval()` blocks on TUI decision (approve / reject / edit / pause / replan; `d`/`t` open diff and test-output pagers)
-8. `_finalise_turn()` writes plan updates, outcome, resets retries
+8. `_finalise_turn()` writes plan updates, outcome, resets retries, and appends the target-project
+   dev logs (`AI_LOG.md` block per approved turn; `AGENTS.md` milestone when a phase completes)
 
 ## Key Design Decisions
 
@@ -220,8 +228,8 @@ project-root/
 - **Writes** (`write_file`, `str_replace`) always pass `whitelist_check()` + `size_check()` before touching
   disk. `NEVER_WRITE_PATTERNS` unconditionally blocks secrets (`.env`, `.pem`, `.key`, `id_rsa`, …).
 - **Reads** (`read_file`) pass `root_check()` — no path traversal outside the project root, no secret files.
-- **Plan files** (`plans/`, `.aimandshoot/`) are blacklisted from model writes — the agent cannot edit its
-  own state store.
+- **Plan files** (`plans/`, `.aimandshoot/`) and the agent-maintained dev logs (root `AGENTS.md`,
+  `AI_LOG.md`) are blacklisted from model writes — the agent cannot edit its own state store.
 - **run_bash** rejects `_DANGEROUS_PATTERNS` (`rm -rf /`, fork bombs, `curl | bash`, `dd if=`, `mkfs.*`) in
   **all** modes, including auto-approval.
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.

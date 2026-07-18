@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The agent now maintains human-readable development logs inside the project it builds:
+  `AI_LOG.md` (one block per approved turn — outcome, files, verification, decision, newest
+  first) and `AGENTS.md` (one dated milestone line when a phase completes). Both are
+  blacklisted from model writes, like the plan store.
 - Live session config from the TUI: `/model architect|builder <id>` (validated against the
   session provider, persisted to config.yaml), `/effort low|medium|high` (output cap +
   extended thinking on high — Anthropic `thinking`, Gemini `thinking_config`),

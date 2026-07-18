@@ -21,6 +21,9 @@ DEFAULT_WHITELIST: list[str] = []  # empty = all paths allowed (set per project)
 DEFAULT_BLACKLIST = [
     "plans/",
     ".aimandshoot/",
+    # Agent-maintained development logs — state, not model-writable output.
+    "AGENTS.md",
+    "AI_LOG.md",
     ".env",
     ".env.",  # matches .env.local, .env.production, etc.
 ]
