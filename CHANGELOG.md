@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- TUI redesigned as a two-pane workspace: left — scrollable session transcript
+  (every event: turns, diffs stats, tests, decisions, notes) with an always-active
+  prompt box (plain text = steering note, `/commands`, single-key decisions when
+  empty); right — session state (status + plan progress) over a session config
+  panel. Minimal-background visual style with clean bordered separation.
 - Setup flows (wizard + `configure`) now ask which models to run — recommended pair, single-model
   (cheapest / highest quality), or custom — and persist the choice to the project `config.yaml`.
 - Full Gemini API support (per ai.google.dev docs, 2026-07): `gemini-3.5-flash` +

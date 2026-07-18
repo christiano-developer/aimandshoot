@@ -1,25 +1,30 @@
 """
 tui.py — Full-screen Textual TUI for aimandshoot.
 
-All user interaction flows through the TUI — no raw input() calls
-in background threads. The orchestrator thread calls wait_for_decision()
-which blocks until the user acts in the TUI.
+Two-pane workspace layout:
 
-Decisions:
-  a  → approve
-  r  → reject (shows inline text input for note, Escape to cancel)
-  e  → edit changed files in $EDITOR (TUI suspends, resumes on exit)
-  p  → pause
-  o  → replan (shows inline confirmation panel)
+  ┌───────────────────────────────┬────────────────────┐
+  │ transcript (scrollback)       │ session state      │
+  │   every event of the session  │   status · plan    │
+  │                               ├────────────────────┤
+  │ menu bar (state / decisions)  │ session config     │
+  │ prompt (always active)        │   models · mode    │
+  └───────────────────────────────┴────────────────────┘
 
-Viewers (available while a decision is pending):
-  d  → diff pager for this turn's file changes
-  t  → test output pager
-  ?  → help overlay (available any time)
+All user interaction flows through the TUI — no raw input() calls in
+background threads. The orchestrator thread calls wait_for_decision()
+which blocks until the user acts here.
 
-The menu bar doubles as the state indicator: dim "working…" with elapsed
-time while the agent runs, bright key menu (plus a terminal bell) when a
-decision is pending.
+The prompt box is always active:
+  · plain text + Enter  → steering note for the next turn
+  · /commands           → /do /plan /skip /rollback /pause /help
+  · single keys         → when the box is EMPTY and a decision is
+                          pending: a r d t e p o (and ? for help any time)
+
+Decisions:  a approve · r reject (box switches to note mode) · e edit in
+$EDITOR (TUI suspends) · p pause · o replan (y/n confirm in the menu bar).
+Viewers: d diff pager · t test-output pager · ? help overlay.
+PgUp/PgDn scroll the transcript from anywhere.
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, Label, OptionList, Static
+from textual.widgets import Input, OptionList, RichLog, Static
 
 _app_instance: Optional["AimandshootApp"] = None
 
@@ -54,43 +59,60 @@ MENU_WAITING = (
     "[bold white][e][/bold white] Edit  "
     "[bold magenta][p][/bold magenta] Pause  "
     "[bold blue][o][/bold blue] Replan  "
-    "[bold green][n][/bold green] Note  "
     "[dim][?] Help[/dim]"
 )
 
-NOTE_LABEL_DEFAULT = (
-    "  [bold green][n][/bold green] Steer next turn (Enter to save, Escape to cancel):"
+MENU_REJECT = (
+    "  [bold red]✍ rejection note[/bold red] — Enter to send  ·  Escape to cancel"
 )
+
+CONFIRM_REPLAN = (
+    "  [bold yellow]⚠ Force Opus replan?[/bold yellow] escalates the current task"
+    " to the architect\n"
+    "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
+)
+
+CONFIRM_ROLLBACK = (
+    "  [bold red]⚠ Rollback last turn?[/bold red] undoes file changes and resets"
+    " the turn counter\n"
+    "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
+)
+
+PROMPT_PLACEHOLDER = "steer the agent — text saves a note · /commands · [?] help"
+PROMPT_PLACEHOLDER_REJECT = "why are you rejecting this turn?"
 
 HELP_MARKUP = "\n".join(
     [
-        "[bold]Keys (when a decision is pending)[/bold]",
+        "[bold]The prompt box (always active)[/bold]",
+        "",
+        "  Plain text + Enter — saved as a steering note for the next prompt.",
+        "  Submit an empty note to clear a saved one.",
+        "  Escape clears what you typed (a saved note is kept).",
+        "",
+        "[bold]Decision keys (box empty, decision pending)[/bold]",
         "",
         "  [bold cyan]a[/bold cyan]  approve this turn",
-        "  [bold red]r[/bold red]  reject — asks for a note explaining why",
+        "  [bold red]r[/bold red]  reject — the box switches to rejection-note mode",
         "  [bold yellow]d[/bold yellow]  view this turn's file diffs",
         "  [bold yellow]t[/bold yellow]  view test output",
         "  [bold white]e[/bold white]  open changed files in $EDITOR (TUI suspends)",
         "  [bold magenta]p[/bold magenta]  pause the session",
         "  [bold blue]o[/bold blue]  force an Opus replan (asks to confirm)",
-        "  [bold green]n[/bold green]  focus the steering-note field",
         "",
-        "[bold]Steering-note field[/bold]",
-        "",
-        "  Plain text — saved as a note injected into the next prompt.",
-        "  Enter saves · Escape cancels editing (a saved note is kept).",
-        "  Submit an empty note to clear a saved one.",
-        "",
-        "[bold]Slash commands (typed in the note field)[/bold]",
+        "[bold]Slash commands[/bold]",
         "",
         "  [cyan]/do <task>[/cyan]     inject a specific task for the next turn",
         "  [cyan]/plan <note>[/cyan]   send a planning note to Opus",
         "  [cyan]/skip[/cyan]          skip the current task",
         "  [cyan]/rollback[/cyan]      roll back the last turn (asks to confirm)",
         "  [cyan]/pause[/cyan]         pause the session",
-        "  [cyan]/help[/cyan]          list commands inline",
+        "  [cyan]/help[/cyan]          list commands in the transcript",
         "",
-        "[dim]Escape or q closes this overlay.[/dim]",
+        "[bold]Scrolling[/bold]",
+        "",
+        "  PgUp/PgDn or the mouse wheel scroll the transcript.",
+        "",
+        "[dim]Escape or q closes this overlay.  ? opens it any time.[/dim]",
     ]
 )
 
@@ -128,120 +150,142 @@ class PagerScreen(ModalScreen):
             event.stop()
 
 
+# ---------------------------------------------------------------------------
+# Prompt input — always focused, dispatches decision hotkeys when empty
+# ---------------------------------------------------------------------------
+
+
+class PromptInput(Input):
+    """The workspace prompt. Typing always works; when the box is empty and a
+    decision is pending, single keys act as decisions (see App._handle_hotkey).
+    PgUp/PgDn are always forwarded to the transcript."""
+
+    def on_key(self, event: events.Key) -> None:
+        app = self.app
+        if not isinstance(app, AimandshootApp):
+            return
+
+        # Transcript scrolling works regardless of input state.
+        if event.key in ("pageup", "pagedown"):
+            log = app.query_one("#transcript", RichLog)
+            if event.key == "pageup":
+                log.scroll_page_up()
+            else:
+                log.scroll_page_down()
+            event.prevent_default()
+            event.stop()
+            return
+
+        # Command-palette navigation while it is showing.
+        palette = app.query_one("#command-palette", OptionList)
+        if palette.display:
+            if event.key == "up":
+                palette.action_cursor_up()
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key == "down":
+                palette.action_cursor_down()
+                event.prevent_default()
+                event.stop()
+                return
+            if event.key == "enter":
+                idx = palette.highlighted
+                matches = app._palette_matches
+                if idx is not None and idx < len(matches):
+                    self.value = matches[idx][0]
+                    self.action_end()
+                    palette.display = False
+                    event.prevent_default()
+                    event.stop()
+                return
+
+        if event.key == "escape":
+            if app._input_mode == "reject":
+                app._exit_reject_mode()
+            elif app._mode == "confirm":
+                app._cancel_confirm()
+            elif self.value:
+                self.value = ""  # clear draft; a saved note is kept
+            else:
+                app.set_focus(None)
+            event.prevent_default()
+            event.stop()
+            return
+
+        # Empty box → single-key decisions / viewers / confirm answers.
+        if not self.value and app._handle_hotkey(event.key, event.character):
+            event.prevent_default()
+            event.stop()
+
+
 class AimandshootApp(App):
     CSS = """
     Screen {
-        background: #0d0d0d;
         layout: vertical;
         layers: base overlay;
     }
 
-    #top-row {
-        height: 50%;
+    #workspace {
         layout: horizontal;
-    }
-
-    #plan-panel {
-        width: 3fr;
-        border-top: solid #3a86ff;
-        padding: 0 1;
-        overflow-y: auto;
-        color: #e0e0e0;
-    }
-
-    #status-panel {
-        width: 2fr;
-        border-top: solid #8338ec;
-        padding: 0 1;
-        color: #e0e0e0;
-    }
-
-    #task-queue-panel {
-        height: 7;
-        border-top: solid #06d6a0;
-        padding: 0 1;
-        overflow: hidden;
-        color: #cccccc;
-    }
-
-    #summary-panel {
         height: 1fr;
-        border-top: solid #444;
+    }
+
+    #left-pane {
+        layout: vertical;
+        width: 3fr;
+    }
+
+    #right-pane {
+        layout: vertical;
+        width: 2fr;
+    }
+
+    #transcript {
+        height: 1fr;
+        border: round #444444;
+        border-title-color: #888888;
         padding: 0 1;
-        overflow: hidden;
-        color: #cccccc;
     }
 
     #menu-bar {
-        height: 3;
-        border-top: solid #333;
-        padding: 0 2;
-        background: #111111;
+        height: 2;
+        padding: 0 1;
         color: #aaaaaa;
     }
 
-    #action-row {
-        height: 5;
-        background: #111111;
-        padding: 0 2;
-        display: none;
+    #prompt-input {
+        height: 3;
+        border: round #555555;
     }
 
-    #action-label {
-        height: 1;
-        color: #f4a261;
-        padding: 0 0;
+    #prompt-input:focus {
+        border: round #6a9955;
+    }
+
+    #state-panel {
+        height: 2fr;
+        border: round #444444;
+        border-title-color: #888888;
+        padding: 0 1;
+        overflow-y: auto;
+    }
+
+    #config-panel {
+        height: 11;
+        border: round #444444;
+        border-title-color: #888888;
+        padding: 0 1;
     }
 
     #command-palette {
         display: none;
         height: 10;
         width: 60;
-        border: round #3a86ff;
-        background: #111;
-        color: #e0e0e0;
+        border: round #666666;
         layer: overlay;
         offset-y: -5;
         dock: bottom;
-    }
-
-    #confirm-row {
-        height: 6;
-        background: #1a1500;
-        border-top: solid #ffbe0b;
-        padding: 0 2;
-        display: none;
-    }
-
-    #confirm-label {
-        height: 2;
-        color: #ffbe0b;
-        padding: 0 0;
-    }
-
-    #confirm-hint {
-        height: 2;
-        color: #aaaaaa;
-        padding: 0 0;
-    }
-
-    #note-row {
-        height: 5;
-        background: #0d1a0d;
-        border-top: solid #2dc653;
-        padding: 0 2;
-        display: block;
-    }
-
-    #note-label {
-        height: 1;
-        color: #2dc653;
-        padding: 0 0;
-    }
-
-    #note-input {
-        height: 3;
-        border: round #2dc653;
     }
 
     PagerScreen {
@@ -252,14 +296,12 @@ class AimandshootApp(App):
     #pager-box {
         width: 90%;
         height: 90%;
-        background: #101010;
-        border: round #3a86ff;
+        background: $surface;
+        border: round #666666;
     }
 
     #pager-title {
         height: 1;
-        background: #16213e;
-        color: #e0e0e0;
     }
 
     #pager-scroll {
@@ -274,10 +316,9 @@ class AimandshootApp(App):
     """
 
     BINDINGS = []
-    # Never auto-focus the first focusable widget: it is the *hidden* reject
-    # input, which would silently swallow menu keystrokes until the first
-    # _show_menu_state() clears focus. Inputs are focused explicitly (n / r).
-    AUTO_FOCUS = None
+    # The prompt box is the workspace's single point of input — it intercepts
+    # decision hotkeys itself when empty, so focusing it at startup is safe.
+    AUTO_FOCUS = "#prompt-input"
 
     def __init__(self) -> None:
         super().__init__()
@@ -286,8 +327,16 @@ class AimandshootApp(App):
         self._event = threading.Event()
         self._plan_store = None  # injected by orchestrator via set_store()
         self._turn_summary = None  # injected by approvals via set_turn_data()
+        self._session_config = None  # injected via set_session_config()
         self._busy_op: str = "starting"
         self._busy_since: float = time.monotonic()
+        # UI modes: _mode ∈ {menu, confirm}; _input_mode ∈ {note, reject}.
+        self._mode: str = "menu"
+        self._confirm_kind: str = "replan"
+        self._input_mode: str = "note"
+        self._status_markup: str = "  [dim]Status:[/dim]  idle"
+        self._plan_markup: str = "  [dim]No plan loaded yet.[/dim]"
+        self._palette_matches: list = []  # commands currently shown in the palette
         self._commands = [
             ("/do ", "Execute mode — inject as next task"),
             ("/plan ", "Discuss mode — sends to Opus"),
@@ -298,58 +347,33 @@ class AimandshootApp(App):
         ]
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="top-row"):
-            yield Static(
-                "  [dim]No plan loaded yet.[/dim]", id="plan-panel", markup=True
-            )
-            yield Static("  [dim]Status:[/dim]  idle", id="status-panel", markup=True)
-        yield Static("  [dim]Task Queue[/dim]", id="task-queue-panel", markup=True)
-        yield Static(
-            "  [dim]Waiting for first turn...[/dim]", id="summary-panel", markup=True
-        )
-        yield Static(MENU_WAITING, id="menu-bar", markup=True)
-        # Reject input row (hidden by default)
-        with Vertical(id="action-row"):
-            yield Label(
-                "  Rejection note (Enter to confirm, Escape to cancel):",
-                id="action-label",
-            )
-            yield Input(
-                placeholder="Why are you rejecting this turn?", id="action-input"
-            )
-        # Human note row (always visible at bottom)
-        with Vertical(id="note-row"):
-            yield Label(NOTE_LABEL_DEFAULT, id="note-label", markup=True)
-            yield Input(
-                placeholder="e.g. Don't use SQLAlchemy, use raw psycopg2",
-                id="note-input",
-            )
-        # Replan confirm row (hidden by default)
-        with Vertical(id="confirm-row"):
-            yield Label(
-                "  [bold yellow]⚠ Force Opus replan?[/bold yellow]\n"
-                "  This will escalate the current task to Opus for replanning.",
-                id="confirm-label",
-                markup=True,
-            )
-            yield Label(
-                "  Press [bold green]y[/bold green] to confirm replan  ·  "
-                "Press [bold red]n[/bold red] or [dim]Escape[/dim] to cancel",
-                id="confirm-hint",
-                markup=True,
-            )
+        with Horizontal(id="workspace"):
+            with Vertical(id="left-pane"):
+                yield RichLog(id="transcript", markup=True, wrap=True)
+                yield Static(MENU_WAITING, id="menu-bar", markup=True)
+                yield PromptInput(placeholder=PROMPT_PLACEHOLDER, id="prompt-input")
+            with Vertical(id="right-pane"):
+                yield Static(self._status_markup, id="state-panel", markup=True)
+                yield Static(
+                    "  [dim]No session config attached.[/dim]",
+                    id="config-panel",
+                    markup=True,
+                )
         yield OptionList(id="command-palette")
 
     def on_mount(self) -> None:
         global _app_instance
         _app_instance = self
-        self.screen.set_focus(None)
+        self.query_one("#transcript", RichLog).border_title = "session"
+        self.query_one("#state-panel", Static).border_title = "state"
+        self.query_one("#config-panel", Static).border_title = "config"
+        self._render_config()
         # 1s heartbeat keeps the busy indicator's elapsed time ticking.
         self.set_interval(1.0, self._refresh_menu)
         self._refresh_menu()
 
     # ------------------------------------------------------------------
-    # Store injection
+    # Injection (store / session config)
     # ------------------------------------------------------------------
 
     def set_store(self, store) -> None:
@@ -360,7 +384,6 @@ class AimandshootApp(App):
         """Return plan store, lazily resolving via orchestrator if not yet injected."""
         if self._plan_store is not None:
             return self._plan_store
-        # Fallback: try to get from orchestrator thread via global app ref
         try:
             import os
             from pathlib import Path
@@ -376,33 +399,74 @@ class AimandshootApp(App):
             pass
         return None
 
+    def set_session_config(self, config) -> None:
+        """Attach the live OrchestratorConfig (before app.run() — rendered on
+        mount; the config panel becomes interactive in a later phase)."""
+        self._session_config = config
+
+    def _render_config(self) -> None:
+        panel = self.query_one("#config-panel", Static)
+        cfg = self._session_config
+        if cfg is None:
+            panel.update("  [dim]No session config attached.[/dim]")
+            return
+        rows = [
+            ("architect", getattr(cfg, "architect_model", "—")),
+            ("builder", getattr(cfg, "builder_model", "—")),
+            ("autonomy", getattr(cfg, "approval_mode", "—")),
+            ("effort", getattr(cfg, "effort", "—")),
+            ("context", getattr(cfg, "context_depth", "—")),
+        ]
+        lines = [f"  [dim]{label:<10}[/dim] {escape(str(value))}" for label, value in rows]
+        panel.update("\n".join(lines))
+
     # ------------------------------------------------------------------
     # Thread-safe setters (called from orchestrator thread)
     # ------------------------------------------------------------------
 
     def set_plan(self, markup: str) -> None:
-        self.call_from_thread(
-            lambda: self.query_one("#plan-panel", Static).update(markup)
-        )
+        self.call_from_thread(self._apply_plan, markup)
+
+    def _apply_plan(self, markup: str) -> None:
+        self._plan_markup = markup
+        self._render_state_panel()
 
     def set_status(self, markup: str) -> None:
-        self.call_from_thread(
-            lambda: self.query_one("#status-panel", Static).update(markup)
-        )
+        self.call_from_thread(self._apply_status, markup)
 
-    def set_task_queue(self, markup: str) -> None:
-        self.call_from_thread(
-            lambda: self.query_one("#task-queue-panel", Static).update(markup)
+    def _apply_status(self, markup: str) -> None:
+        self._status_markup = markup
+        self._render_state_panel()
+
+    def _render_state_panel(self) -> None:
+        self.query_one("#state-panel", Static).update(
+            f"{self._status_markup}\n\n{self._plan_markup}"
         )
 
     def set_summary(self, markup: str) -> None:
-        self.call_from_thread(
-            lambda: self.query_one("#summary-panel", Static).update(markup)
-        )
+        """Turn summaries are transcript events in the workspace layout."""
+        self.transcript(markup)
+
+    def transcript(self, markup: str) -> None:
+        """Append an event to the transcript. Safe from any thread."""
+        try:
+            self.call_from_thread(self._append_transcript, markup)
+        except Exception:
+            # call_from_thread refuses same-thread calls — append directly.
+            try:
+                self._append_transcript(markup)
+            except Exception:
+                pass
+
+    def _append_transcript(self, markup: str) -> None:
+        self.query_one("#transcript", RichLog).write(markup)
 
     def set_turn_data(self, summary) -> None:
         """Store the full TurnSummary so viewers (d/t) can render it."""
-        self._turn_summary = summary
+        try:
+            self.call_from_thread(setattr, self, "_turn_summary", summary)
+        except Exception:
+            self._turn_summary = summary
 
     def set_busy(self, operation: str) -> None:
         """Update the busy indicator. Safe to call from the orchestrator thread."""
@@ -426,13 +490,19 @@ class AimandshootApp(App):
             bar = self.query_one("#menu-bar", Static)
         except Exception:
             return
-        if self._waiting:
+        if self._mode == "confirm":
+            bar.update(
+                CONFIRM_ROLLBACK if self._confirm_kind == "rollback" else CONFIRM_REPLAN
+            )
+        elif self._input_mode == "reject":
+            bar.update(MENU_REJECT)
+        elif self._waiting:
             bar.update(MENU_WAITING)
         else:
             elapsed = int(time.monotonic() - self._busy_since)
             bar.update(
                 f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]  ·  "
-                f"[bold green][n][/bold green] Note  [dim][?] Help[/dim]"
+                f"[dim]type to steer · [?] help[/dim]"
             )
 
     # ------------------------------------------------------------------
@@ -452,35 +522,98 @@ class AimandshootApp(App):
         self._event.wait()
         return self._decision or ""
 
+    def _decide(self, decision: str) -> None:
+        """Resolve the pending decision and wake the orchestrator thread."""
+        self._waiting = False
+        self._decision = decision
+        self._mode = "menu"
+        if self._input_mode == "reject":
+            self._exit_reject_mode(refresh=False)
+        self._refresh_menu()
+        self._event.set()
+
     # ------------------------------------------------------------------
     # UI state transitions (all called from main/TUI thread)
     # ------------------------------------------------------------------
 
     def _show_menu_state(self) -> None:
-        """Normal menu — waiting for a/r/d/t/e/p/o."""
-        self.query_one("#menu-bar").display = True
-        self.query_one("#action-row").display = False
-        self.query_one("#confirm-row").display = False
-        self.screen.set_focus(None)
+        """Decision pending — show the key menu and ring once."""
+        self._mode = "menu"
         self._refresh_menu()
         if self._waiting:
-            # The human is likely tabbed away — ring once when their input is needed.
+            # The human is likely tabbed away — ring once when input is needed.
             self.bell()
 
-    def _show_reject_state(self) -> None:
-        """Show rejection note input."""
-        self.query_one("#menu-bar").display = False
-        self.query_one("#action-row").display = True
-        self.query_one("#confirm-row").display = False
-        self.query_one("#action-input", Input).clear()
-        self.query_one("#action-input", Input).focus()
+    def _enter_reject_mode(self) -> None:
+        self._input_mode = "reject"
+        prompt = self.query_one("#prompt-input", PromptInput)
+        prompt.value = ""
+        prompt.placeholder = PROMPT_PLACEHOLDER_REJECT
+        prompt.focus()
+        self._refresh_menu()
 
-    def _show_replan_state(self) -> None:
-        """Show replan confirmation."""
-        self.query_one("#menu-bar").display = False
-        self.query_one("#action-row").display = False
-        self.query_one("#confirm-row").display = True
-        self.screen.set_focus(None)
+    def _exit_reject_mode(self, refresh: bool = True) -> None:
+        self._input_mode = "note"
+        prompt = self.query_one("#prompt-input", PromptInput)
+        prompt.value = ""
+        prompt.placeholder = PROMPT_PLACEHOLDER
+        if refresh:
+            self._refresh_menu()
+
+    def _enter_confirm(self, kind: str) -> None:
+        self._mode = "confirm"
+        self._confirm_kind = kind
+        self.query_one("#prompt-input", PromptInput).value = ""
+        self._refresh_menu()
+
+    def _cancel_confirm(self) -> None:
+        self._mode = "menu"
+        self._refresh_menu()
+
+    # ------------------------------------------------------------------
+    # Hotkey dispatch (box empty / focus elsewhere)
+    # ------------------------------------------------------------------
+
+    def _handle_hotkey(self, key: str, character: Optional[str] = None) -> bool:
+        """Single-key actions. Returns True when the key was consumed."""
+        if isinstance(self.screen, PagerScreen):
+            return False
+
+        if key == "question_mark" or character == "?":
+            self._open_help()
+            return True
+
+        if self._mode == "confirm":
+            if key == "y":
+                if self._confirm_kind == "rollback":
+                    self._decide("rollback_confirmed")
+                else:
+                    self._decide("o")
+                return True
+            if key in ("n", "escape"):
+                self._cancel_confirm()
+                return True
+            return False
+
+        if not self._waiting or self._input_mode == "reject":
+            return False
+
+        if key in ("a", "e", "p"):
+            self._decide(key)
+            return True
+        if key == "r":
+            self._enter_reject_mode()
+            return True
+        if key == "d":
+            self._open_diffs()
+            return True
+        if key == "t":
+            self._open_tests()
+            return True
+        if key == "o":
+            self._enter_confirm("replan")
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Viewers (modal pagers)
@@ -509,170 +642,68 @@ class AimandshootApp(App):
         self.push_screen(PagerScreen("Test output", body))
 
     # ------------------------------------------------------------------
-    # Key handling
+    # Key handling — App level (prompt box handles its own keys)
     # ------------------------------------------------------------------
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id != "note-input":
+    def on_key(self, event: events.Key) -> None:
+        if isinstance(self.screen, PagerScreen):
             return
+        if self.query_one("#prompt-input", PromptInput).has_focus:
+            return  # PromptInput dispatches its own hotkeys
+        if event.key in ("pageup", "pagedown"):
+            log = self.query_one("#transcript", RichLog)
+            if event.key == "pageup":
+                log.scroll_page_up()
+            else:
+                log.scroll_page_down()
+            event.stop()
+            return
+        if self._handle_hotkey(event.key, event.character):
+            event.stop()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "prompt-input":
+            return
         val = event.value
         palette = self.query_one("#command-palette", OptionList)
-
-        if val.startswith("/"):
+        if val.startswith("/") and self._input_mode == "note":
             palette.display = True
             palette.clear_options()
-            matches = [c for c in self._commands if c[0].startswith(val)]
-            if matches:
-                for cmd, desc in matches:
+            self._palette_matches = [c for c in self._commands if c[0].startswith(val)]
+            if self._palette_matches:
+                for cmd, desc in self._palette_matches:
                     palette.add_option(f"{cmd:<10} [dim]{desc}[/dim]")
             else:
                 palette.display = False
         else:
             palette.display = False
 
-    def _input_focused(self) -> bool:
-        return (
-            self.query_one("#note-input", Input).has_focus
-            or self.query_one("#action-input", Input).has_focus
-        )
-
-    def on_key(self, event: events.Key) -> None:
-        # Modal pagers own their keys entirely.
-        if isinstance(self.screen, PagerScreen):
-            return
-
-        # Help is available any time — even while the agent is working —
-        # unless the user is typing in an input field.
-        if (event.key == "question_mark" or event.character == "?") and (
-            not self._input_focused()
-        ):
-            self._open_help()
-            event.stop()
-            return
-
-        if not self._waiting:
-            return
-
-        action_row_visible = self.query_one("#action-row").display
-        confirm_row_visible = self.query_one("#confirm-row").display
-        palette = self.query_one("#command-palette", OptionList)
-
-        # ── Command Palette navigation ──
-        if palette.display and self.query_one("#note-input").has_focus:
-            if event.key == "up":
-                palette.action_cursor_up()
-                event.stop()
-                return
-            elif event.key == "down":
-                palette.action_cursor_down()
-                event.stop()
-                return
-            elif event.key == "enter":
-                idx = palette.highlighted
-                if idx is not None:
-                    cmd_text = self._commands[idx][0]
-                    self.query_one("#note-input", Input).value = cmd_text
-                    palette.display = False
-                    event.stop()
-                return
-
-        # ── In confirm (replan y/n) state ──
-        if confirm_row_visible:
-            if event.key == "y":
-                self._waiting = False
-                if self._decision == "rollback_pending":
-                    # Actual rollback happens in orchestrator or we can do it here if we have store
-                    # Let's signal 'rollback' to wait_for_decision
-                    self._decision = "rollback_confirmed"
-                else:
-                    self._decision = "o"  # confirmed replan
-                self._show_menu_state()
-                self._event.set()
-                event.stop()
-            elif event.key in ("n", "escape"):
-                # Cancelled — go back to menu, re-enable waiting
-                self._show_menu_state()
-                # Re-arm waiting so user can pick something else
-                self._waiting = True
-                event.stop()
-            return
-
-        # ── In action-input (reject note) state ──
-        # Input widget handles Enter via on_input_submitted
-        # Handle Escape to cancel
-        if action_row_visible:
-            if event.key == "escape":
-                self._show_menu_state()
-                self._waiting = True  # re-arm
-                event.stop()
-            return
-
-        # ── In note-input state — Escape cancels editing (saved note is kept) ──
-        note_input = self.query_one("#note-input", Input)
-        if note_input.has_focus:
-            if event.key == "escape":
-                note_input.clear()
-                self.query_one("#note-label", Label).update(NOTE_LABEL_DEFAULT)
-                self.screen.set_focus(None)
-                event.stop()
-            return
-
-        # ── Normal menu state ──
-        if event.key in ("a", "e", "p"):
-            self._waiting = False
-            self._decision = event.key
-            self._event.set()
-            event.stop()
-
-        elif event.key == "r":
-            self._show_reject_state()
-            event.stop()
-
-        elif event.key == "d":
-            self._open_diffs()
-            event.stop()
-
-        elif event.key == "t":
-            self._open_tests()
-            event.stop()
-
-        elif event.key == "o":
-            self._show_replan_state()
-            event.stop()
-
-        elif event.key == "n":
-            self.query_one("#note-input", Input).focus()
-            event.stop()
-
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "action-input":
-            note = event.value.strip()
-            self._waiting = False
-            self._decision = f"reject:{note}"
-            self._show_menu_state()
-            self._event.set()
+        if event.input.id != "prompt-input":
+            return
+        text = event.value.strip()
 
-        elif event.input.id == "note-input":
-            note = event.value.strip()
+        if self._input_mode == "reject":
+            self._decide(f"reject:{text}")
+            return
+
+        if text.startswith("/"):
             store = self._get_store()
-            if not store:
-                return
+            if store:
+                self._handle_slash_command(text, store)
+            event.input.clear()
+            return
 
-            if note.startswith("/"):
-                self._handle_slash_command(note, store)
-                event.input.clear()
-                return
-
-            if note:
-                store.write_human_note(note)
-                self.query_one("#note-label", Label).update(
-                    f"  [bold green]✔ Note saved:[/bold green] {note[:60]}"
-                )
-            else:
-                store.clear_human_note()
-                self.query_one("#note-label", Label).update(NOTE_LABEL_DEFAULT)
-            self.screen.set_focus(None)
+        store = self._get_store()
+        if not store:
+            return
+        if text:
+            store.write_human_note(text)
+            self.transcript(f"  [green]✎ note saved:[/green] {escape(text[:80])}")
+        else:
+            store.clear_human_note()
+            self.transcript("  [dim]✎ note cleared[/dim]")
+        event.input.clear()
 
     def _handle_slash_command(self, note: str, store) -> None:
         cmd_parts = note.split(" ", 1)
@@ -683,30 +714,21 @@ class AimandshootApp(App):
             if args:
                 store.write_current_task(args)
                 store.append_audit("human_command", {"command": "/do", "args": args})
-                self.query_one("#note-label", Label).update(
-                    f"  [bold blue]✔ Task set:[/bold blue] {args[:60]}"
-                )
+                self.transcript(f"  [blue]▶ task set:[/blue] {escape(args[:80])}")
             else:
-                self.query_one("#note-label", Label).update(
-                    "[red]✖ /do requires a task description[/red]"
-                )
+                self.transcript("  [red]✖ /do requires a task description[/red]")
 
         elif cmd == "/plan":
             if args:
                 store.write_human_note(args)
                 store.append_audit("human_command", {"command": "/plan", "args": args})
-                self.query_one("#note-label", Label).update(
-                    f"  [bold blue]✔ Planning note set:[/bold blue] {args[:60]}"
-                )
+                self.transcript(f"  [blue]▶ planning note:[/blue] {escape(args[:80])}")
             else:
-                self.query_one("#note-label", Label).update(
-                    "[red]✖ /plan requires a note[/red]"
-                )
+                self.transcript("  [red]✖ /plan requires a note[/red]")
 
         elif cmd == "/skip":
             session = store.read_session()
             phase = session.get("active_phase", 1)
-            # Try to get current task name from current_task.md
             current_task_raw = store.read_current_task()
             task_name = "unknown"
             for line in current_task_raw.splitlines():
@@ -714,33 +736,20 @@ class AimandshootApp(App):
                 if line:
                     task_name = line
                     break
-
             store.update_subplan_task_status(phase, task_name, "complete")
             store.clear_current_task()
             store.append_audit("human_command", {"command": "/skip", "task": task_name})
-            self.query_one("#note-label", Label).update(
-                f"  [bold yellow]✔ Skipped:[/bold yellow] {task_name[:40]}"
-            )
+            self.transcript(f"  [yellow]⏭ skipped:[/yellow] {escape(task_name[:60])}")
 
         elif cmd == "/rollback":
-            # Repurpose replan confirm row for rollback
-            self._decision = "rollback_pending"  # Internal state
-            self.query_one("#confirm-label", Label).update(
-                "  [bold red]⚠ Rollback last turn?[/bold red]\n"
-                "  This will undo all file changes and reset the turn counter."
-            )
-            self._show_replan_state()
+            self._enter_confirm("rollback")
 
         elif cmd == "/pause":
-            self._waiting = False
-            self._decision = "p"
-            self._event.set()
+            self._decide("p")
 
         elif cmd == "/help":
-            help_text = "Commands: " + "  ".join(c[0].strip() for c in self._commands)
-            self.query_one("#note-label", Label).update(f"[dim]{help_text}[/dim]")
-
-        self.screen.set_focus(None)
+            help_text = "  ".join(c[0].strip() for c in self._commands)
+            self.transcript(f"  [dim]commands: {help_text}[/dim]")
 
     # ------------------------------------------------------------------
     # Lifecycle

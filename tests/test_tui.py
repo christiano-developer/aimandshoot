@@ -1,16 +1,19 @@
 """
-test_tui.py — Headless Textual pilot tests for the TUI.
+test_tui.py — Headless Textual pilot tests for the workspace TUI.
 
 Uses App.run_test() (Textual's built-in headless harness) driven with a
 plain asyncio.run() wrapper so no pytest-asyncio dependency is needed.
 
-Covers: panel composition, decision keys, the d/t/? modal pagers, the
-busy-state menu bar, and Escape semantics on the note field.
+Covers: two-pane composition, decision hotkeys through the always-active
+prompt box, typing precedence, reject/confirm modes, steering notes and
+slash commands, the transcript, the d/t/? modal pagers, and the busy menu.
 """
 
 from __future__ import annotations
 
 import asyncio
+
+from textual.widgets import RichLog
 
 from aimandshoot.ui.approvals import TurnSummary, make_file_diff
 from aimandshoot.ui.tui import (
@@ -45,30 +48,56 @@ def _make_summary(**overrides) -> TurnSummary:
     return TurnSummary(**defaults)
 
 
+class _Store:
+    """Sentinel plan store recording note/command writes."""
+
+    def __init__(self):
+        self.notes = []
+        self.cleared = False
+        self.tasks = []
+        self.audits = []
+
+    def write_human_note(self, note):
+        self.notes.append(note)
+
+    def clear_human_note(self):
+        self.cleared = True
+
+    def write_current_task(self, task):
+        self.tasks.append(task)
+
+    def append_audit(self, event, data):
+        self.audits.append((event, data))
+
+
 # ---------------------------------------------------------------------------
 # Composition
 # ---------------------------------------------------------------------------
 
 
-def test_panels_compose():
+def test_workspace_composes():
     async def inner():
         app = AimandshootApp()
         async with app.run_test():
             for panel_id in (
-                "#plan-panel",
-                "#status-panel",
-                "#task-queue-panel",
-                "#summary-panel",
+                "#workspace",
+                "#left-pane",
+                "#transcript",
                 "#menu-bar",
-                "#note-input",
+                "#prompt-input",
+                "#right-pane",
+                "#state-panel",
+                "#config-panel",
             ):
                 assert app.query_one(panel_id) is not None
+            # Prompt box owns focus from the start.
+            assert app.query_one("#prompt-input").has_focus
 
     run(inner())
 
 
 # ---------------------------------------------------------------------------
-# Decision keys
+# Decision hotkeys through the prompt box
 # ---------------------------------------------------------------------------
 
 
@@ -86,16 +115,16 @@ def test_approve_edit_pause_keys_set_decision():
     run(inner())
 
 
-def test_reject_flow_captures_note():
+def test_typing_takes_precedence_over_hotkeys():
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             app._waiting = True
-            await pilot.press("r")
-            assert app.query_one("#action-row").display  # note input shown
-            await pilot.press("b", "a", "d", "enter")
-            assert app._decision == "reject:bad"
-            assert app._event.is_set()
+            # Box non-empty → letters are text, not decisions.
+            await pilot.press("x", "a", "p")
+            assert app.query_one("#prompt-input").value == "xap"
+            assert app._decision is None
+            assert not app._event.is_set()
 
     run(inner())
 
@@ -108,6 +137,188 @@ def test_keys_ignored_when_not_waiting():
             await pilot.press("a")
             assert app._decision is None
             assert not app._event.is_set()
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Reject mode
+# ---------------------------------------------------------------------------
+
+
+def test_reject_flow_captures_note():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("r")
+            assert app._input_mode == "reject"
+            bar = str(app.query_one("#menu-bar").render())
+            assert "rejection note" in bar
+            await pilot.press("b", "a", "d", "enter")
+            assert app._decision == "reject:bad"
+            assert app._event.is_set()
+            assert app._input_mode == "note"  # mode restored after deciding
+
+    run(inner())
+
+
+def test_reject_escape_returns_to_menu_still_waiting():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("r")
+            await pilot.press("h", "m")
+            await pilot.press("escape")
+            assert app._input_mode == "note"
+            assert app._waiting is True
+            assert app.query_one("#prompt-input").value == ""
+            bar = str(app.query_one("#menu-bar").render())
+            assert "Approve" in bar
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Replan confirm
+# ---------------------------------------------------------------------------
+
+
+def test_replan_confirm_flow():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("o")
+            assert app._mode == "confirm"
+            bar = str(app.query_one("#menu-bar").render())
+            assert "replan" in bar.lower()
+            await pilot.press("y")
+            assert app._decision == "o"
+            assert app._event.is_set()
+
+    run(inner())
+
+
+def test_replan_confirm_cancel():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("o")
+            await pilot.press("n")
+            assert app._mode == "menu"
+            assert app._waiting is True
+            assert app._decision is None
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Steering notes + slash commands
+# ---------------------------------------------------------------------------
+
+
+def test_steering_note_saved_via_prompt():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
+            await pilot.press("u", "s", "e", "enter")
+            assert store.notes == ["use"]
+            assert app.query_one("#prompt-input").value == ""
+
+    run(inner())
+
+
+def test_escape_clears_draft_without_clearing_store():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
+            await pilot.press("h", "i")
+            await pilot.press("escape")
+            assert app.query_one("#prompt-input").value == ""  # draft discarded
+            assert store.cleared is False  # saved note untouched
+
+    run(inner())
+
+
+def test_slash_do_sets_task():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
+            for ch in "/do fix":
+                await pilot.press("space" if ch == " " else ch)
+            await pilot.press("enter")
+            assert store.tasks == ["fix"]
+            assert ("human_command", {"command": "/do", "args": "fix"}) in store.audits
+
+    run(inner())
+
+
+def test_slash_pause_resolves_decision():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
+            app._waiting = True
+            for ch in "/pause":
+                await pilot.press(ch)
+            await pilot.press("enter")
+            assert app._decision == "p"
+            assert app._event.is_set()
+
+    run(inner())
+
+
+def test_command_palette_shows_on_slash():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            await pilot.press("slash")
+            palette = app.query_one("#command-palette")
+            assert palette.display
+
+    run(inner())
+
+
+def test_palette_completion_uses_filtered_matches():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            # "/s" filters to /skip only; completing must not pick /do (index 0
+            # of the full list) — the filtered list is what the palette shows.
+            await pilot.press("slash", "s")
+            palette = app.query_one("#command-palette")
+            assert palette.display
+            palette.highlighted = 0
+            await pilot.press("enter")
+            assert app.query_one("#prompt-input").value == "/skip"
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Transcript
+# ---------------------------------------------------------------------------
+
+
+def test_transcript_receives_summary_events():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test():
+            log = app.query_one("#transcript", RichLog)
+            before = len(log.lines)
+            app.set_summary("  [bold]TURN 1[/bold]\n  did things")
+            app.transcript("  [dim]note[/dim]")
+            assert len(log.lines) > before
 
     run(inner())
 
@@ -165,7 +376,7 @@ def test_help_pager_available_while_busy():
 
 
 # ---------------------------------------------------------------------------
-# Busy-state menu bar
+# Busy-state menu bar + state/config panels
 # ---------------------------------------------------------------------------
 
 
@@ -174,9 +385,9 @@ def test_menu_bar_shows_busy_then_menu():
         app = AimandshootApp()
         async with app.run_test():
             app._waiting = False
-            app._apply_busy("calling sonnet")
+            app._apply_busy("calling builder")
             bar = str(app.query_one("#menu-bar").render())
-            assert "working" in bar and "calling sonnet" in bar
+            assert "working" in bar and "calling builder" in bar
             # Decision pending → bright menu restored
             app._waiting = True
             app._show_menu_state()
@@ -186,36 +397,37 @@ def test_menu_bar_shows_busy_then_menu():
     run(inner())
 
 
-def test_menu_waiting_lists_new_keys():
+def test_menu_waiting_lists_keys():
     assert "[d]" in MENU_WAITING and "[t]" in MENU_WAITING and "[e]" in MENU_WAITING
-    assert "[s]" not in MENU_WAITING  # sandbox key fully removed (roadmap step 9)
+    assert "[s]" not in MENU_WAITING  # sandbox key removed
+    assert "[n]" not in MENU_WAITING  # note key gone — the box is always active
 
 
-# ---------------------------------------------------------------------------
-# Note field Escape semantics
-# ---------------------------------------------------------------------------
-
-
-def test_note_escape_cancels_edit_without_clearing_store():
+def test_state_panel_merges_status_and_plan():
     async def inner():
         app = AimandshootApp()
-        async with app.run_test() as pilot:
-            app._waiting = True
+        async with app.run_test():
+            app._apply_status("  Status: running")
+            app._apply_plan("  Phase 1: setup")
+            panel = str(app.query_one("#state-panel").render())
+            assert "running" in panel and "Phase 1" in panel
 
-            # Sentinel store: fails the test if Escape clears the saved note.
-            class Store:
-                cleared = False
+    run(inner())
 
-                def clear_human_note(self):
-                    Store.cleared = True
 
-            app.set_store(Store())
-            await pilot.press("n")  # focus note field
-            await pilot.press("h", "i")
-            await pilot.press("escape")
-            assert app.query_one("#note-input").value == ""  # draft discarded
-            assert Store.cleared is False  # saved note untouched
-            assert not app.query_one("#note-input").has_focus
+def test_config_panel_renders_session_config():
+    async def inner():
+        class Cfg:
+            architect_model = "claude-opus-4-6"
+            builder_model = "claude-sonnet-4-6"
+            approval_mode = "manual"
+
+        app = AimandshootApp()
+        app.set_session_config(Cfg())
+        async with app.run_test():
+            panel = str(app.query_one("#config-panel").render())
+            assert "claude-opus-4-6" in panel
+            assert "manual" in panel
 
     run(inner())
 

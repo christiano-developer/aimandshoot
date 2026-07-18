@@ -135,16 +135,25 @@ aimandshoot replan
 
 ## TUI Controls
 
+The TUI is a two-pane workspace: a scrollable session transcript with an
+always-active prompt box on the left, session state and config on the right.
+Type plain text + Enter in the prompt box to save a steering note for the next
+turn; PgUp/PgDn or the mouse wheel scroll the transcript.
+
+Single keys act when the prompt box is **empty** and a decision is pending:
+
 | Key | Action |
 |-----|--------|
 | `a` | Approve the current turn |
-| `r` | Reject — enter a note explaining why |
+| `r` | Reject — the box switches to rejection-note mode |
+| `d` | View this turn's file diffs (pager) |
+| `t` | View test output (pager) |
+| `e` | Open changed files in `$EDITOR` (TUI suspends) |
 | `p` | Pause the session |
 | `o` | Force Opus replan (with confirmation) |
-| `s` | Sandbox replay |
-| `n` | Write a steering note for the next turn |
+| `?` | Help overlay (available any time) |
 
-### Slash Commands (in the note input)
+### Slash Commands (in the prompt box)
 
 | Command | Description |
 |---------|-------------|

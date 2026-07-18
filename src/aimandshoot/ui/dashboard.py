@@ -103,6 +103,11 @@ class Dashboard:
 
     def print(self, message: str):
         plain = re.sub(r"\[/?[^\]]+\]", "", message).strip()
+        from .tui import get_app
+
+        app = get_app()
+        if app and plain:
+            app.transcript(f"  [dim]{plain}[/dim]")
         self.update_status(operation=plain[:60] if plain else "…")
 
     def print_rule(self, title: str = ""):

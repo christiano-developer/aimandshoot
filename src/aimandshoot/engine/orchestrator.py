@@ -279,7 +279,6 @@ class Orchestrator:
 
     def _sync_dashboard_plan(self) -> None:
         from ..ui.dashboard import parse_plan_for_dashboard
-        from ..ui.tui import get_app
 
         session = self.store.read_session()
         active_phase = session.get("active_phase")
@@ -294,53 +293,13 @@ class Orchestrator:
             active_phase=active_phase,
             active_task=active_task,
         )
+        # The state panel renders status + plan progress together; the old
+        # separate task-queue window is covered by the plan's active phase.
         self.dashboard.update_plan(
             phases=phases,
             active_phase=active_phase,
             active_task=active_task,
         )
-
-        app = get_app()
-        if not app:
-            return
-
-        if not active_phase:
-            app.set_task_queue("  [dim]Task Queue[/dim]\n  [dim]No active phase.[/dim]")
-            return
-
-        active_phase_data = next(
-            (p for p in phases if p["number"] == active_phase), None
-        )
-        if not active_phase_data:
-            app.set_task_queue(
-                "  [dim]Task Queue[/dim]\n  [dim]Phase data missing.[/dim]"
-            )
-            return
-
-        tasks = active_phase_data["tasks"]
-        active_idx = -1
-        for i, t in enumerate(tasks):
-            if t["status"] == "active":
-                active_idx = i
-                break
-
-        if active_idx == -1:
-            app.set_task_queue("  [dim]Task Queue[/dim]\n  [dim]No active task.[/dim]")
-            return
-
-        start_idx = max(0, active_idx - 2)
-        end_idx = min(len(tasks), active_idx + 3)
-
-        lines = ["  [dim]Task Queue[/dim]"]
-        for i in range(start_idx, end_idx):
-            t = tasks[i]
-            if t["status"] == "complete":
-                lines.append(f"  [dim][x] {t['name']}[/dim]")
-            elif t["status"] == "active":
-                lines.append(f"  [bold green]-> {t['name']}[/bold green]")
-            else:
-                lines.append(f"  [ ] {t['name']}")
-        app.set_task_queue("\n".join(lines))
 
     def _main_loop(self) -> None:
         # Inject store into TUI so human notes can be written directly
