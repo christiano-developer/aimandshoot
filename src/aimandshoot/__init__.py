@@ -1,4 +1,4 @@
-"""aimandshoot — Structured episodic AI coding agent. Opus plans, Sonnet executes."""
+"""aimandshoot — Structured episodic AI coding agent. An architect model plans, a builder model executes."""
 
 try:
     from importlib.metadata import version, PackageNotFoundError

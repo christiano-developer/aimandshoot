@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Gemini responses were silently truncated by default thinking.** Gemini models think by
+  default and thought tokens count toward `max_output_tokens` — at effort low/medium the
+  visible answer could be starved down to a truncated fragment that failed XML parsing on
+  every turn. The router now always sends an explicit `thinking_config`: budget 0 at
+  low/medium (128 floor for pro-class models, which cannot fully disable thinking), the
+  configured budget at high.
+- Gemini `thoughts_token_count` is now counted into output tokens and cost — thinking
+  usage was previously invisible to the audit log and budget enforcement.
+- Truncated responses (`stop_reason` MAX_TOKENS) are now reported as truncation, and the
+  output cap is doubled for the retry (ceiling 16384, reset on the next parsed response) —
+  previously they were misreported as the model violating the XML format.
+- An unparseable architect replan is no longer written raw into `plans/current_task.md`
+  (which poisoned every later prompt) — the current task is kept; a truncated replan
+  retries with a raised cap, any other failure stops the run with a clear message.
+- Init and replan prompts now require subplan tasks as `- [ ]` markdown checkboxes —
+  progress tracking counts checkboxes, so other list formats showed phases as 0/0 tasks.
+- Phase titles no longer render as "Phase 1: Phase 1: …" when the subplan heading already
+  contains the prefix.
+- User-facing "Opus" naming replaced with role-based "architect" wording across the wizard,
+  status panel, help text, and README — the labels were wrong for non-Anthropic sessions.
+
 ### Added
 - The agent now maintains human-readable development logs inside the project it builds:
   `AI_LOG.md` (one block per approved turn — outcome, files, verification, decision, newest

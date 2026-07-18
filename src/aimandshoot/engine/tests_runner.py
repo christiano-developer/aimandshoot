@@ -277,7 +277,7 @@ def build_retry_context(status: RetryStatus) -> str:
     lines = [f"\n⚠ RETRY {status.attempt - 1} of {status.max_retries} for task '{status.task_name}'"]
 
     if status.is_last_attempt:
-        lines.append("⚠ THIS IS YOUR LAST ATTEMPT before Opus escalation.")
+        lines.append("⚠ THIS IS YOUR LAST ATTEMPT before architect escalation.")
         lines.append("  Review ALL previous failures carefully before proceeding.\n")
     
     lines.append("Previous failure(s):")

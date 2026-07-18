@@ -410,12 +410,12 @@ class TestThinkingWiring:
             )
         assert resp.text == "the answer"
 
-    def test_gemini_thinking_config_sent_when_budgeted(self, monkeypatch):
+    @staticmethod
+    def _gemini_env(monkeypatch, response=None):
+        """Install a fake google.genai and return (captured_config, client)."""
         import sys
         import types as pytypes
         from types import SimpleNamespace
-
-        from aimandshoot.providers.router import call_model
 
         captured: dict = {}
 
@@ -433,16 +433,24 @@ class TestThinkingWiring:
         monkeypatch.setitem(sys.modules, "google", fake_google)
         monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
 
+        if response is None:
+            response = SimpleNamespace(
+                text="ok",
+                candidates=[],
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=10,
+                    candidates_token_count=5,
+                    cached_content_token_count=0,
+                ),
+            )
         client = MagicMock()
-        client.models.generate_content.return_value = SimpleNamespace(
-            text="ok",
-            candidates=[],
-            usage_metadata=SimpleNamespace(
-                prompt_token_count=10,
-                candidates_token_count=5,
-                cached_content_token_count=0,
-            ),
-        )
+        client.models.generate_content.return_value = response
+        return captured, client
+
+    def test_gemini_thinking_config_sent_when_budgeted(self, monkeypatch):
+        from aimandshoot.providers.router import call_model
+
+        captured, client = self._gemini_env(monkeypatch)
         with patch("aimandshoot.providers.router._build_client", return_value=client):
             call_model(
                 "prompt",
@@ -455,6 +463,53 @@ class TestThinkingWiring:
             {"thinking_budget": 4096},
         )
         assert captured["max_output_tokens"] == 8192
+
+    def test_gemini_thinking_disabled_by_default(self, monkeypatch):
+        """Gemini defaults to dynamic thinking that eats the output cap —
+        no budget must mean an explicit thinking_budget=0."""
+        from aimandshoot.providers.router import call_model
+
+        captured, client = self._gemini_env(monkeypatch)
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("prompt", GEMINI_3_5_FLASH, provider="google")
+        assert captured["thinking_config"] == (
+            "thinking_config",
+            {"thinking_budget": 0},
+        )
+
+    def test_gemini_pro_gets_thinking_floor(self, monkeypatch):
+        """Pro-class models cannot fully disable thinking — floor of 128."""
+        from aimandshoot.providers.router import call_model
+
+        captured, client = self._gemini_env(monkeypatch)
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("prompt", GEMINI_3_1_PRO, provider="google")
+        assert captured["thinking_config"] == (
+            "thinking_config",
+            {"thinking_budget": 128},
+        )
+
+    def test_gemini_thought_tokens_counted_in_output(self, monkeypatch):
+        """thoughts_token_count is billed at the output rate — it must be
+        summed into output_tokens or usage/cost go under-reported."""
+        from types import SimpleNamespace
+
+        from aimandshoot.providers.router import call_model
+
+        response = SimpleNamespace(
+            text="short answer",
+            candidates=[],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=1170,
+                candidates_token_count=161,
+                thoughts_token_count=3935,
+                cached_content_token_count=0,
+            ),
+        )
+        captured, client = self._gemini_env(monkeypatch, response)
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            resp = call_model("prompt", GEMINI_3_5_FLASH, provider="google")
+        assert resp.output_tokens == 161 + 3935
 
 
 # ======================================================================

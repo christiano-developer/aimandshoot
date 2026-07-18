@@ -144,18 +144,34 @@ class Orchestrator:
             enabled=config.dashboard_enabled,
         )
         self._files_written_this_turn: list[str] = []
+        # Doublings applied to the output cap after truncated responses;
+        # reset to 0 on the next successfully parsed response.
+        self._output_token_boost: int = 0
+
+    #: Hard ceiling for the truncation-boosted output cap.
+    _OUTPUT_CAP_CEILING = 16384
 
     def _router_config(self) -> RouterConfig:
         """Build a per-call RouterConfig from the live session config.
 
         The effort preset sets the output cap and thinking budget; an explicit
-        max_output_tokens in config.yaml overrides the preset's cap."""
+        max_output_tokens in config.yaml overrides the preset's cap. A pending
+        truncation boost doubles the cap (up to _OUTPUT_CAP_CEILING) so the
+        retry of a MAX_TOKENS-truncated response has room to finish."""
         params = effort_params(self.config.effort)
         max_tokens = self.config.max_output_tokens or params["max_tokens"]
+        max_tokens = min(
+            max_tokens * (2**self._output_token_boost), self._OUTPUT_CAP_CEILING
+        )
         return RouterConfig(
             max_tokens=max_tokens,
             thinking_budget=params["thinking_budget"],
         )
+
+    @staticmethod
+    def _is_truncated(response) -> bool:
+        """True when the model stopped because it hit the output-token cap."""
+        return (response.stop_reason or "").upper() in ("MAX_TOKENS", "LENGTH")
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -201,6 +217,10 @@ class Orchestrator:
                 f"  Go:                go test ./...\n"
                 f"  Ruby/RSpec:        bundle exec rspec\n"
                 f"  Rust:              cargo test\n\n"
+                f"Every phase subplan MUST list its tasks as markdown "
+                f'checkboxes ("- [ ] task description"), one per task — '
+                f"progress is tracked by counting these checkboxes, and any "
+                f"other list format shows as zero tasks.\n\n"
                 f"Respond with exactly:\n"
                 f"<task_result>\n"
                 f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
@@ -236,6 +256,10 @@ class Orchestrator:
                 f"  Ruby/RSpec:        bundle exec rspec\n"
                 f"  Rust:              cargo test\n"
                 f"  No tests yet:      (leave empty)\n\n"
+                f"Every phase subplan MUST list its tasks as markdown "
+                f'checkboxes ("- [ ] task description"), one per task — '
+                f"progress is tracked by counting these checkboxes, and any "
+                f"other list format shows as zero tasks.\n\n"
                 f"Respond with exactly:\n"
                 f"<task_result>\n"
                 f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
@@ -275,7 +299,7 @@ class Orchestrator:
         )
 
         self.dashboard.print(
-            f"[bold]Opus plan received.[/bold] Cost: ${response.cost:.4f}"
+            f"[bold]Architect plan received.[/bold] Cost: ${response.cost:.4f}"
         )
         self.dashboard.stop()
         self._apply_init_plan(response.text)
@@ -452,9 +476,26 @@ class Orchestrator:
         # Parse
         try:
             parsed = parse_response(response.text)
+            self._output_token_boost = 0
         except ParseError as e:
-            record_failure(self.store, task_name, f"Parse error: {e}")
-            self.dashboard.print(f"[red]Parse error: {e}[/red]")
+            if self._is_truncated(response):
+                self._output_token_boost = min(self._output_token_boost + 1, 2)
+                record_failure(
+                    self.store,
+                    task_name,
+                    "Response truncated at the output-token cap "
+                    f"({response.output_tokens} output tokens, "
+                    f"stop_reason={response.stop_reason}). The cap has been "
+                    "raised for the retry — keep the response focused.",
+                )
+                self.dashboard.print(
+                    f"[yellow]Response truncated at the output-token cap "
+                    f"(stop_reason={response.stop_reason}) — raising the cap "
+                    f"and retrying.[/yellow]"
+                )
+            else:
+                record_failure(self.store, task_name, f"Parse error: {e}")
+                self.dashboard.print(f"[red]Parse error: {e}[/red]")
             return True
 
         # Apply file changes
@@ -584,7 +625,7 @@ class Orchestrator:
 
         # Show replan summary in TUI status panel
         snippet = response.text[:500].replace("\n", " ")
-        self.dashboard.update_status(operation=f"Opus replan ready: {snippet[:80]}")
+        self.dashboard.update_status(operation=f"Architect replan ready: {snippet[:80]}")
 
         # The approval decision already came through the TUI (key 'o' + y/n confirm)
         # so we auto-apply here — user already confirmed in the TUI before this ran
@@ -592,6 +633,7 @@ class Orchestrator:
 
         try:
             parsed = parse_response(response.text)
+            self._output_token_boost = 0
             active_phase = self.store.read_session().get("active_phase", 1)
             if parsed.plan_diff.subplan_update:
                 self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
@@ -602,11 +644,26 @@ class Orchestrator:
                 self.store.write_master_plan(parsed.plan_diff.master_plan_update)
             if parsed.plan_diff.next_task:
                 self.store.write_current_task(parsed.plan_diff.next_task)
-        except ParseError:
-            self.dashboard.print(
-                "[yellow]Could not parse Opus response — writing raw.[/yellow]"
+        except ParseError as e:
+            # Never write an unparseable response into the plan store — a raw
+            # dump as current_task.md poisons every later prompt.
+            log.warning(
+                "Architect replan unparseable (stop_reason=%s): %s",
+                response.stop_reason,
+                response.text[:500],
             )
-            self.store.write_current_task(response.text)
+            if self._is_truncated(response):
+                self._output_token_boost = min(self._output_token_boost + 1, 2)
+                self.dashboard.print(
+                    "[yellow]Architect replan truncated at the output-token "
+                    "cap — raising the cap and retrying the escalation.[/yellow]"
+                )
+                return True  # retries stay exhausted → escalates again
+            self.dashboard.print(
+                f"[red]Architect replan unparseable ({e}) — keeping the "
+                "current task and stopping. Review and resume.[/red]"
+            )
+            return False
 
         reset_retry(self.store, task_name)
         return True

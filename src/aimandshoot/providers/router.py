@@ -275,10 +275,18 @@ def call_model(
                 }
                 if config.system_prompt:
                     genai_config_kwargs["system_instruction"] = config.system_prompt
-                if config.thinking_budget:
-                    genai_config_kwargs["thinking_config"] = types.ThinkingConfig(
-                        thinking_budget=config.thinking_budget
-                    )
+                # Thinking must be set explicitly: Gemini models default to
+                # dynamic thinking, and thought tokens count toward
+                # max_output_tokens — left on defaults, thinking can consume
+                # the whole cap and truncate the visible answer.
+                # budget None/0 → disabled; pro-class models cannot fully
+                # disable thinking, so they get the documented 128 minimum.
+                thinking_budget = config.thinking_budget or 0
+                if thinking_budget == 0 and "pro" in model:
+                    thinking_budget = 128
+                genai_config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_budget=thinking_budget
+                )
 
                 response = client.models.generate_content(  # type: ignore
                     model=model,
@@ -294,8 +302,14 @@ def call_model(
                     input_tokens = (
                         getattr(response.usage_metadata, "prompt_token_count", 0) or 0
                     )
+                    # Thought tokens are billed at the output rate but reported
+                    # separately from candidates_token_count — sum both, or
+                    # thinking usage goes uncounted (and unbudgeted).
                     output_tokens = (
                         getattr(response.usage_metadata, "candidates_token_count", 0)
+                        or 0
+                    ) + (
+                        getattr(response.usage_metadata, "thoughts_token_count", 0)
                         or 0
                     )
                     # Implicit-cache hits (byte-identical stable prefix ≥4,096

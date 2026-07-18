@@ -298,6 +298,13 @@ class TestOpusReplanPrompt:
         assert "Attempt 1" in result.text
         assert "import error" in result.text
 
+    def test_replan_prompt_requires_checkbox_tasks(self, seeded_store: PlanStore):
+        """Subplan updates must demand '- [ ]' checkboxes — progress tracking
+        counts them, and non-checkbox lists show as zero tasks."""
+        result = assemble_opus_replan_prompt(seeded_store, trigger="retry_exhausted")
+        assert "- [ ]" in result.text
+        assert "checkbox" in result.text.lower()
+
     def test_replan_role_is_opus(self, seeded_store: PlanStore):
         result = assemble_opus_replan_prompt(seeded_store, trigger="human_replan")
         assert result.role == "opus"

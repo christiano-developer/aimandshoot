@@ -378,6 +378,11 @@ def assemble_opus_replan_prompt(
         trigger_section += "\n**Previous attempt summaries:**\n"
         for i, attempt in enumerate(failure_history, 1):
             trigger_section += f"\nAttempt {i}:\n{attempt}\n"
+    trigger_section += (
+        "\nIf you update a subplan, its tasks MUST be markdown checkboxes "
+        '("- [ ] task description") — progress is tracked by counting these '
+        "checkboxes, and any other list format shows as zero tasks.\n"
+    )
 
     # Build as custom opus prompt
     role_header = _role_header("opus", turn) + f"\n\n**Replan trigger:** {trigger}"

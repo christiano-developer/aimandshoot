@@ -1,14 +1,14 @@
 # aimandshoot
 
-**Structured episodic AI coding agent — Claude Opus plans, Claude Sonnet executes.**
+**Structured episodic AI coding agent — an architect model plans, a builder model executes.**
 
-aimandshoot breaks large coding tasks into phased plans and executes them one turn at a time. Opus (architect) decomposes your goal into a master plan with phases and tasks. Sonnet (builder) executes each task, writing code, running tests, and reporting results. You review every change before it's committed.
+aimandshoot breaks large coding tasks into phased plans and executes them one turn at a time. The architect model decomposes your goal into a master plan with phases and tasks. The builder model executes each task, writing code, running tests, and reporting results. Defaults: Claude Opus/Sonnet on Anthropic, Gemini 3.1 Pro Preview/3.5 Flash on Google. You review every change before it's committed.
 
 Per-turn prompt distillation keeps every prompt under 6K tokens regardless of project size. All state lives on the filesystem — sessions can be paused, resumed, and rolled back across process restarts.
 
 ## Features
 
-- **Two-model architecture** — Opus plans, Sonnet executes. Automatic escalation to Opus when Sonnet fails repeatedly.
+- **Two-model architecture** — the architect plans, the builder executes. Automatic escalation to the architect when the builder fails repeatedly.
 - **Full-screen TUI** — Live status dashboard, plan viewer, turn summaries, and approval menu powered by [Textual](https://textual.textualize.io/).
 - **Human-in-the-loop approval** — Review diffs, approve, reject with notes, pause, or force a replan before any change lands.
 - **Auto-pilot mode** — Skip manual approval when tests pass (`--auto`).
@@ -16,7 +16,7 @@ Per-turn prompt distillation keeps every prompt under 6K tokens regardless of pr
 - **Budget enforcement** — Set a USD spend limit per session. Alerts at configurable thresholds, hard stop at the limit.
 - **Prompt caching** — Three-block cache split (stable / per-phase / per-turn) reduces token costs on Anthropic.
 - **Sandbox mode** — Dry-run all file operations and bash commands without touching disk.
-- **Retry logic** — Failed tasks retry up to N times with failure context, then auto-escalate to Opus.
+- **Retry logic** — Failed tasks retry up to N times with failure context, then auto-escalate to the architect.
 - **Existing project support** — Scan an existing codebase and plan additions/changes on top of it.
 - **Audit trail** — Every model call, file write, and human decision is logged to `audit.jsonl`.
 
@@ -129,7 +129,7 @@ aimandshoot audit --turn 5 --event token_usage --limit 10
 aimandshoot pause
 aimandshoot resume
 
-# Force Opus replan
+# Force an architect replan
 aimandshoot replan
 ```
 
@@ -150,7 +150,7 @@ Single keys act when the prompt box is **empty** and a decision is pending:
 | `t` | View test output (pager) |
 | `e` | Open changed files in `$EDITOR` (TUI suspends) |
 | `p` | Pause the session |
-| `o` | Force Opus replan (with confirmation) |
+| `o` | Force an architect replan (with confirmation) |
 | `?` | Help overlay (available any time) |
 
 ### Slash Commands (in the prompt box)
@@ -158,7 +158,7 @@ Single keys act when the prompt box is **empty** and a decision is pending:
 | Command | Description |
 |---------|-------------|
 | `/do <task>` | Inject a specific task for the next turn |
-| `/plan <note>` | Send a planning note to Opus |
+| `/plan <note>` | Send a planning note to the architect |
 | `/skip` | Skip the current task |
 | `/rollback` | Rollback the last turn (with confirmation) |
 | `/pause` | Pause the session |
@@ -179,7 +179,7 @@ alert_threshold: 7.00
 
 # Approval
 approval_mode: manual     # manual | auto
-opus_always_manual: true  # Opus plan updates always require manual approval
+opus_always_manual: true  # architect plan updates always require manual approval
 
 # Effort — low | medium | high (high adds extended thinking).
 # Context depth — recent completed-turn records sent with each prompt.
@@ -197,7 +197,7 @@ test_required: false      # false = warn but don't block on test failure
 # File safety
 whitelist: []             # empty = allow all paths (add dirs to restrict)
 max_file_bytes: 1000000   # 1MB — writes above this require confirmation
-max_retries: 3            # escalate to Opus after this many failures
+max_retries: 3            # escalate to the architect after this many failures
 
 # Dashboard
 dashboard_enabled: true
@@ -230,7 +230,7 @@ User ─── CLI/Wizard ─── Orchestrator ─┬── Router ───�
 
 ### How It Works
 
-1. **Init**: Opus decomposes your goal into a master plan with phased subplans.
+1. **Init**: the architect decomposes your goal into a master plan with phased subplans.
 2. **Turn loop**: Each turn, the assembler builds a prompt from the current plan state (kept under 6K tokens). Sonnet executes the current task and returns structured XML with file operations and plan updates.
 3. **Apply**: File writes and edits are extracted from the response and applied via the tools system (with snapshots for rollback).
 4. **Test**: If files were written, the test suite runs automatically.

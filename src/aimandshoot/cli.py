@@ -200,7 +200,7 @@ def cmd_status(args, root: Path) -> None:
     print(f"  Status       : {session.get('status', 'unknown')}")
     print(f"  Turn         : {session.get('turn', 0)}")
     print(f"  Active phase : {session.get('active_phase', '—')}")
-    print(f"  Opus calls   : {session.get('opus_call_count', 0)}")
+    print(f"  Architect calls: {session.get('opus_call_count', 0)}")
     print(f"  Session cost : ${sc.total_cost:.4f}")
     print()
     subplan_texts = {p: store.read_subplan(p) for p in store.list_subplans()}
@@ -479,7 +479,7 @@ def cmd_configure(args, root: Path) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aimandshoot",
-        description="Structured episodic agent — Opus plans, Sonnet executes.",
+        description="Structured episodic agent — an architect model plans, a builder model executes.",
     )
     parser.add_argument("--project", "-p", default=".", help="Project root directory")
     sub = parser.add_subparsers(dest="command", required=False)
@@ -491,7 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stack",
         default="",
         help="Optional tech stack hint e.g. 'Node/Express', 'Go', 'Python/FastAPI'. "
-        "If omitted, Opus infers from the goal.",
+        "If omitted, the architect infers from the goal.",
     )
 
     p_start = sub.add_parser("start", help="Start or resume the agent loop")
@@ -731,7 +731,7 @@ def cmd_wizard(root: Path) -> None:
     # ── NEW PROJECT ─────────────────────────────────────────────────────
     if mode == "New project":
         stack = questionary.text(
-            "Tech stack? (blank — Opus decides)",
+            "Tech stack? (blank — architect decides)",
             default="",
         ).ask()
         if stack is None:
@@ -757,7 +757,7 @@ def cmd_wizard(root: Path) -> None:
         # Summary
         print("\n  " + "─" * 42)
         print(f"  Goal:      {goal}")
-        print(f"  Stack:     {stack or 'Opus will decide'}")
+        print(f"  Stack:     {stack or 'architect will decide'}")
         print(f"  Budget:    ${budget:.2f}")
         print(f"  Approval:  {approval_mode}")
         print("  " + "─" * 42 + "\n")
@@ -766,7 +766,7 @@ def cmd_wizard(root: Path) -> None:
         if not go:
             return
 
-        print("\n  Calling Opus...\n")
+        print("\n  Calling the architect...\n")
         config = load_config(
             root,
             {
@@ -800,7 +800,7 @@ def cmd_wizard(root: Path) -> None:
             return
 
         protected_str = questionary.text(
-            "Files or directories Opus should NEVER read or write? "
+            "Files or directories the agent should NEVER read or write? "
             "(comma-separated, blank to skip)",
             default="",
         ).ask()
@@ -866,7 +866,7 @@ def cmd_wizard(root: Path) -> None:
         # Summary
         print("\n  " + "─" * 42)
         print(f"  Goal:      {goal}")
-        print(f"  Stack:     {stack_detected or 'Opus will detect'}")
+        print(f"  Stack:     {stack_detected or 'architect will detect'}")
         print(
             f"  Scanned:   ~{file_count} entries (gitignore {'respected' if respect_gi else 'ignored'})"
         )
@@ -880,7 +880,7 @@ def cmd_wizard(root: Path) -> None:
         if not go:
             return
 
-        print("\n  Calling Opus...\n")
+        print("\n  Calling the architect...\n")
         config = load_config(
             root,
             {

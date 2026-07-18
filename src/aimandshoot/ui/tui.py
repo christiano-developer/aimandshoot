@@ -67,7 +67,7 @@ MENU_REJECT = (
 )
 
 CONFIRM_REPLAN = (
-    "  [bold yellow]⚠ Force Opus replan?[/bold yellow] escalates the current task"
+    "  [bold yellow]⚠ Force architect replan?[/bold yellow] escalates the current task"
     " to the architect\n"
     "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
 )
@@ -97,12 +97,12 @@ HELP_MARKUP = "\n".join(
         "  [bold yellow]t[/bold yellow]  view test output",
         "  [bold white]e[/bold white]  open changed files in $EDITOR (TUI suspends)",
         "  [bold magenta]p[/bold magenta]  pause the session",
-        "  [bold blue]o[/bold blue]  force an Opus replan (asks to confirm)",
+        "  [bold blue]o[/bold blue]  force an architect replan (asks to confirm)",
         "",
         "[bold]Slash commands[/bold]",
         "",
         "  [cyan]/do <task>[/cyan]     inject a specific task for the next turn",
-        "  [cyan]/plan <note>[/cyan]   send a planning note to Opus",
+        "  [cyan]/plan <note>[/cyan]   send a planning note to the architect",
         "  [cyan]/skip[/cyan]          skip the current task",
         "  [cyan]/rollback[/cyan]      roll back the last turn (asks to confirm)",
         "  [cyan]/pause[/cyan]         pause the session",
@@ -346,7 +346,7 @@ class AimandshootApp(App):
         self._palette_matches: list = []  # commands currently shown in the palette
         self._commands = [
             ("/do ", "Execute mode — inject as next task"),
-            ("/plan ", "Discuss mode — sends to Opus"),
+            ("/plan ", "Discuss mode — sends to the architect"),
             ("/skip", "Skip current task"),
             ("/rollback", "Rollback last turn"),
             ("/pause", "Pause session"),

@@ -155,7 +155,7 @@ class Dashboard:
             f"  [dim]Session[/dim]    [bold]${s.session_cost:.4f}[/bold]\n"
             f"  [dim]Budget[/dim]     {bar} ${s.budget_limit:.2f}\n"
             f"  [dim]Remaining[/dim]  [{rem_color}]${remaining:.4f}[/{rem_color}]\n\n"
-            f"  [dim]Opus calls[/dim] {s.opus_call_count}\n"
+            f"  [dim]Architect[/dim]  {s.opus_call_count} calls\n"
             f"  [dim]Retries[/dim]    {s.retry_count}"
         )
         app.set_status(markup)
@@ -262,6 +262,9 @@ def parse_plan_for_dashboard(
     for phase_num, text in sorted(subplan_texts.items()):
         m = _re.search(r"^#{1,3}\s+(.+)$", text, _re.MULTILINE)
         title = m.group(1).strip() if m else f"Phase {phase_num}"
+        # Headings usually already start with "Phase N:" — strip it, the
+        # renderer adds its own prefix.
+        title = _re.sub(r"^Phase\s+\d+\s*[:\-—]\s*", "", title)
         tasks = []
         for match in _re.finditer(r"^\s*-\s+\[([x>\ ])\]\s+(.+)$", text, _re.MULTILINE):
             marker, name = match.group(1), match.group(2).strip()
