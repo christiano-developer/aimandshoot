@@ -137,7 +137,7 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `state/plan_store.py` | All filesystem I/O for plan state (sole source of truth) | `PlanStore.*` — read/write master_plan, subplans, session, audit |
 | `state/snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
 | `state/audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
-| `providers/router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries | `call_model()` |
+| `providers/router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries; tool-use conversations | `call_model()`, `ModelConversation` |
 | `providers/mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
 | `prompts/assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
 | `prompts/parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
@@ -185,20 +185,34 @@ project-root/
 
 1. `_execute_turn()` increments turn, checks retry budget
 2. `assemble_prompt()` reads plan store → builds XML prompt with cache split + token budgets
-3. `call_model()` sends to the builder model (Anthropic/Vertex/Gemini) with retries + backoff
-4. `parse_response()` extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>`
-5. `_apply_file_changes()` regex-extracts `<write_file>` / `<str_replace>` from task_result, applies via tools
+3. `ModelConversation` opens a native tool-use conversation with the builder (Anthropic
+   `tool_use` / Gemini `function_call`), retries + backoff per call
+4. Tool loop: each model-requested call (`read_file`, `list_files`, `write_file`,
+   `str_replace`, `run_bash`) is executed by `_run_builder_tool()` under the safety guards;
+   results — including rejection reasons — go back to the model, which self-corrects
+   mid-turn. Iteration cap (`_MAX_TOOL_ITERATIONS`) + in-loop budget enforcement; a failed
+   turn rolls back its unapproved writes.
+5. `parse_response()` extracts the final `<task_result>`, `<plan_diff>`, `<outcome_summary>`
+   (inline `<write_file>`/`<str_replace>` blocks in task_result still apply via
+   `_apply_file_changes()` as a legacy fallback)
 6. `run_tests()` runs the target project's test suite if files were written
 7. `request_approval()` blocks on TUI decision (approve / reject / edit / pause / replan; `d`/`t` open diff and test-output pagers)
-8. `_finalise_turn()` writes plan updates, outcome, resets retries, and appends the target-project
-   dev logs (`AI_LOG.md` block per approved turn; `AGENTS.md` milestone when a phase completes)
+8. `_finalise_turn()` writes plan updates, outcome (Files: from actually-applied ops, never
+   model claims), resets retries, and appends the target-project dev logs (`AI_LOG.md` block
+   per approved turn; `AGENTS.md` milestone when a phase completes)
+
+The architect (init / replan / escalation) stays single-shot `call_model()` — no tools.
 
 ## Key Design Decisions
 
 - **Stateless between turns**: all state in the filesystem; the process can crash and resume.
 - **Per-turn prompt distillation**: every prompt assembled fresh from the plan store, kept under ~6K tokens.
 - **Prompt caching**: 3-block split (stable / per-phase / per-turn) for the Anthropic cache API.
-- **XML response contract**: the model must produce exactly 3 XML sections — `parser.py` enforces this.
+- **Native tool-use editing**: the builder reads and edits files via provider-native tool calls
+  (`tools/schemas.py` declarations, `ModelConversation` loop) — it fetches exactly the context it
+  needs, and rejected operations feed back as errors it can fix in the same turn. Never reintroduce
+  blind edits: a model cannot `str_replace` content it hasn't read.
+- **XML response contract**: the final message must produce exactly 3 XML sections — `parser.py` enforces this.
 - **str_replace exact-once**: the target string must appear exactly once, preventing ambiguous edits.
 - **Retry → Opus escalation**: after `max_retries` failures, auto-escalate to Opus for replanning.
 - **Model roles** (`config.yaml: architect_model` / `builder_model`): the architect plans, the builder
@@ -239,8 +253,9 @@ project-root/
 ## Common Development Patterns
 
 - **Adding a tool**: create `tools/new_tool.py` using `ToolConfig`/`ToolResult`; call `whitelist_check()`
-  for writes, `root_check()` for reads, `resolve()` for paths; add regex extraction in
-  `engine/orchestrator._apply_file_changes()`.
+  for writes, `root_check()` for reads, `resolve()` for paths; declare it in
+  `tools/schemas.py` (`BUILDER_TOOL_SCHEMAS`) and dispatch it in
+  `engine/orchestrator._run_builder_tool()`.
 - **Adding a CLI command**: add a handler in `cli.py`, register it in `build_parser()` subparsers and the
   `dispatch` dict in `main()`.
 - **Changing prompt structure**: edit `prompts/assembler.py` section budgets + `_render_sections()` order;

@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Builder turns now edit files through a native tool-use loop.** The model calls
+  `read_file` / `list_files` / `write_file` / `str_replace` / `run_bash` as provider-native
+  tools (Anthropic `tool_use`, Gemini `function_call`); the orchestrator executes each call
+  under the existing safety guards and returns the result — including rejection reasons, so
+  the model corrects itself within the same turn. Previously the builder never saw any file
+  contents (prompts carried only plans and outcomes), so every `str_replace` was hallucinated
+  — 100% of live edit attempts failed "old_str not found" — and files written blind drifted
+  apart (JS targeting DOM IDs the HTML didn't have). The final response keeps the
+  three-section XML contract; inline `<write_file>`/`<str_replace>` blocks still apply as a
+  legacy fallback. One approval gate per turn, unchanged; per-call cost recording, an
+  iteration cap, and in-loop budget enforcement bound the loop; a failed turn rolls back its
+  unapproved writes.
+- The scripted mock now speaks the tool-use conversation shape (tool calls first, final XML
+  after results), exercising the real pipeline offline; its script turn now derives from the
+  session turn (a fresh client per call had silently pinned it to turn 1).
+
 ### Fixed
+- Dev-log and outcome "Files:" lines now record the files actually applied this turn, not
+  the model's `files_changed` claim — live runs logged files that were never written.
 - **A model omitting `<next_task>` no longer ends the project.** Plan advancement is now
   checkbox-driven: on an approved turn without a `<subplan_update>`, the first open task of the
   active phase is marked done (tasks run in order); without a `<next_task>`, the next open subplan

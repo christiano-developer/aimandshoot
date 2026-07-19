@@ -47,8 +47,10 @@ from ..state.plan_store import PlanStore
 from ..providers.router import (
     OPUS,
     SONNET,
+    ModelConversation,
     RouterConfig,
     RouterError,
+    ToolResultMessage,
     call_model,
     effort_params,
 )
@@ -68,6 +70,10 @@ from .tests_runner import (
     run_tests,
 )
 from ..tools.base import ToolConfig
+from ..tools.list_files import list_files
+from ..tools.read_file import read_file
+from ..tools.run_bash import run_bash
+from ..tools.schemas import BUILDER_TOOL_SCHEMAS
 from ..tools.str_replace import str_replace
 from ..tools.write_file import write_file
 
@@ -150,6 +156,12 @@ class Orchestrator:
 
     #: Hard ceiling for the truncation-boosted output cap.
     _OUTPUT_CAP_CEILING = 32768
+    #: Max model calls answering tool requests within one builder turn.
+    _MAX_TOOL_ITERATIONS = 12
+    #: Longest read_file content returned to the model (chars).
+    _TOOL_READ_CAP = 30_000
+    #: Longest run_bash output tail returned to the model (chars).
+    _TOOL_OUTPUT_TAIL = 4_000
 
     def _router_config(self) -> RouterConfig:
         """Build a per-call RouterConfig from the live session config.
@@ -440,40 +452,69 @@ class Orchestrator:
 
         self.dashboard.update_status(operation="calling builder...")
 
-        # Call model
+        # Call model — a builder turn is a native tool-use conversation: the
+        # model reads and edits files via tools, sees every result (including
+        # rejection reasons, so it can correct itself mid-turn), and finishes
+        # with the three-section XML response.
+        tool_cfg = self._make_tool_config(turn)
+        file_diffs: list = []
         try:
             router_cfg = self._router_config()
-            response = call_model(
-                assembled.dynamic_text or assembled.text,
+            router_cfg.tools = BUILDER_TOOL_SCHEMAS
+            convo = ModelConversation(
                 self.config.builder_model,
                 config=router_cfg,
                 api_key=self.config.api_key,
+            )
+            response = convo.start(
+                assembled.dynamic_text or assembled.text,
                 cached_blocks=assembled.cached_blocks,
             )
+            self._record_builder_call(turn, response)
+
+            iterations = 0
+            while response.tool_calls and iterations < self._MAX_TOOL_ITERATIONS:
+                iterations += 1
+                results = [
+                    self._run_builder_tool(tc, tool_cfg, turn, file_diffs)
+                    for tc in response.tool_calls
+                ]
+                if iterations >= self._MAX_TOOL_ITERATIONS:
+                    results[-1].output += (
+                        "\n\n[Tool budget for this turn is exhausted — reply "
+                        "with the three XML sections now, no more tool calls.]"
+                    )
+                response = convo.send_tool_results(results)
+                self._record_builder_call(turn, response)
+                # A runaway tool loop must not burn the session budget
+                # silently between the per-turn checks in the main loop.
+                enforce_budget(
+                    self.store,
+                    self.config.budget_limit,
+                    self.config.alert_threshold,
+                )
         except RouterError as e:
             record_failure(self.store, task_name, f"Router error: {e}")
             self.dashboard.print(f"[red]Router error: {e}[/red]")
+            self._discard_unapproved_writes()
             return True
 
-        record_turn_cost(
-            self.store,
-            turn,
-            self.config.builder_model,
-            response.input_tokens,
-            response.output_tokens,
-            response.cost,
-            response.cache_write_tokens,
-            response.cache_read_tokens,
-        )
-        sc = self.store.read_session()["token_usage"]["total_cost"]
-        self.dashboard.update_cost(session_cost=sc, turn_cost=response.cost)
-        self.dashboard.update_status(
-            input_tokens=response.input_tokens,
-            output_tokens=response.output_tokens,
-            operation="parsing response...",
-        )
+        if response.tool_calls:
+            record_failure(
+                self.store,
+                task_name,
+                f"Used all {self._MAX_TOOL_ITERATIONS} tool iterations without "
+                "producing the final three-section response.",
+            )
+            self.dashboard.print(
+                "[red]Builder exhausted the tool-call budget without a final "
+                "response — retrying the task.[/red]"
+            )
+            self._discard_unapproved_writes()
+            return True
 
         # Parse
+        self.dashboard.update_status(operation="parsing response...")
         try:
             parsed = parse_response(response.text)
             self._output_token_boost = 0
@@ -496,23 +537,18 @@ class Orchestrator:
             else:
                 record_failure(self.store, task_name, f"Parse error: {e}")
                 self.dashboard.print(f"[red]Parse error: {e}[/red]")
+            self._discard_unapproved_writes()
             return True
 
-        # Apply file changes
-        self.dashboard.update_status(operation="applying file changes...")
-        file_diffs = self._apply_file_changes(turn, parsed)
-        if not file_diffs and len(parsed.task_result.raw) > 500:
-            # A large task_result with nothing extracted usually means the
-            # model wrote files in some format the regexes don't match.
-            log.warning(
-                "No file ops extracted from a %d-char task_result — head: %s",
-                len(parsed.task_result.raw),
-                parsed.task_result.raw[:800],
-            )
-            self.dashboard.print(
-                "[yellow]task_result contained no <write_file>/<str_replace> "
-                "blocks — if files were expected, the model likely used the "
-                "wrong format (see log).[/yellow]"
+        # Legacy fallback: the tool loop is the primary path for file work,
+        # but a model that still emits inline <write_file>/<str_replace>
+        # blocks in task_result gets them applied too.
+        file_diffs += self._apply_file_changes(turn, parsed)
+        if not file_diffs:
+            log.info(
+                "Turn %d made no file changes — task_result head: %s",
+                turn,
+                parsed.task_result.raw[:200],
             )
 
         # Run tests
@@ -696,6 +732,118 @@ class Orchestrator:
             snapshot_fn=lambda t, p: self.store.snapshot_file(t, p),
             turn=turn,
         )
+
+    def _record_builder_call(self, turn: int, response) -> None:
+        """Record cost + dashboard stats for one model call of the tool loop."""
+        record_turn_cost(
+            self.store,
+            turn,
+            self.config.builder_model,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
+        )
+        sc = self.store.read_session()["token_usage"]["total_cost"]
+        self.dashboard.update_cost(session_cost=sc, turn_cost=response.cost)
+        self.dashboard.update_status(
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+        )
+
+    def _run_builder_tool(
+        self, tc, tool_cfg: ToolConfig, turn: int, file_diffs: list
+    ) -> ToolResultMessage:
+        """Execute one model-requested tool call and package the result.
+
+        Failures come back as is_error results — the model sees the reason
+        and can correct itself within the same turn."""
+        name = tc.name
+        args = tc.input or {}
+        path_str = str(args.get("path", "") or "")
+        self.dashboard.update_status(
+            operation=f"builder tool: {name} {path_str}".strip()
+        )
+
+        if name == "read_file":
+            res = read_file(path_str, tool_cfg)
+            output = res.output if res.ok else (res.error or "read failed")
+            if res.ok and len(output) > self._TOOL_READ_CAP:
+                output = output[: self._TOOL_READ_CAP] + "\n[... truncated ...]"
+            return ToolResultMessage(tc.id, name, output, is_error=not res.ok)
+
+        if name == "list_files":
+            res = list_files(path_str, tool_cfg)
+            return ToolResultMessage(
+                tc.id,
+                name,
+                res.output if res.ok else (res.error or "list failed"),
+                is_error=not res.ok,
+            )
+
+        if name == "run_bash":
+            command = str(args.get("command", "") or "")
+            self.dashboard.print(f"[dim]run_bash: {command[:80]}[/dim]")
+            res = run_bash(command, tool_cfg)
+            tail = (res.output or "")[-self._TOOL_OUTPUT_TAIL:]
+            if res.ok:
+                return ToolResultMessage(tc.id, name, tail or "(no output)")
+            return ToolResultMessage(
+                tc.id,
+                name,
+                ((res.error or "command failed") + "\n" + tail).strip(),
+                is_error=True,
+            )
+
+        if name in ("write_file", "str_replace"):
+            before = ""
+            target = self.config.root / path_str if path_str else None
+            if target is not None and target.exists():
+                try:
+                    before = target.read_text(encoding="utf-8")
+                except OSError:
+                    pass
+            if name == "write_file":
+                content = str(args.get("content", "") or "")
+                res = write_file(path_str, content, tool_cfg)
+                after = content
+            else:
+                old_str = str(args.get("old_str", "") or "")
+                new_str = str(args.get("new_str", "") or "")
+                res = str_replace(path_str, old_str, new_str, tool_cfg)
+                after = before.replace(old_str, new_str, 1)
+            if res.ok and self.config.sandbox:
+                return ToolResultMessage(
+                    tc.id, name, f"OK (sandbox — {path_str} not written)."
+                )
+            if res.ok:
+                self._files_written_this_turn.append(path_str)
+                file_diffs.append(make_file_diff(path_str, before, after))
+                self.store.append_audit(
+                    "file_write",
+                    {"turn": turn, "files": [path_str], "action": name},
+                )
+                self.dashboard.print(f"[dim]{name}: {path_str} ✓[/dim]")
+                return ToolResultMessage(
+                    tc.id, name, f"OK — {name} applied to {path_str}."
+                )
+            error = res.error or f"{name} failed"
+            log.warning("%s %s rejected: %s", name, path_str, error)
+            self.dashboard.print(f"[red]{name} {path_str} rejected: {error}[/red]")
+            return ToolResultMessage(tc.id, name, error, is_error=True)
+
+        return ToolResultMessage(tc.id, name, f"Unknown tool '{name}'.", is_error=True)
+
+    def _discard_unapproved_writes(self) -> None:
+        """Roll back files written during a failed turn — changes may only
+        stay on disk once the human has approved them."""
+        if self._files_written_this_turn:
+            self.dashboard.print(
+                "[dim]Rolled back this turn's unapproved file changes.[/dim]"
+            )
+            self._rollback_current_turn()
+            self._files_written_this_turn = []
 
     # ------------------------------------------------------------------
     # Existing-project scanning
@@ -881,9 +1029,13 @@ class Orchestrator:
             else:
                 self.store.clear_current_task()
 
+        # Files come from what was actually applied this turn — never from
+        # the model's files_changed claim (live runs logged files that were
+        # never written).
+        actual_files = ", ".join(dict.fromkeys(self._files_written_this_turn))
         outcome_text = (
             f"Turn {turn}: {parsed.outcome_summary.what_was_done or 'completed'}\n\n"
-            f"Files: {', '.join(parsed.outcome_summary.files_changed) or 'none'}\n"
+            f"Files: {actual_files or 'none'}\n"
             f"Decisions: {parsed.outcome_summary.decisions_locked or 'none'}"
         )
         self.store.append_completed(outcome_text)
@@ -929,7 +1081,7 @@ class Orchestrator:
             tests_desc = {True: "tests passed", False: "tests FAILED"}.get(
                 tests_passed, "no tests run"
             )
-            files = ", ".join(parsed.outcome_summary.files_changed) or "none"
+            files = ", ".join(dict.fromkeys(self._files_written_this_turn)) or "none"
             block = "\n".join(
                 [
                     f"## {today} — Turn {turn:04d}: {task_name}",

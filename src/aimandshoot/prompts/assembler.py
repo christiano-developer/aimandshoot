@@ -64,24 +64,9 @@ MIN_SECTION_TOKENS = 50
 # ---------------------------------------------------------------------------
 
 
-def get_default_constraints(stack: str = "") -> str:
-    """Return coding constraints tailored to the detected stack."""
-    base = """\
-- File operations go inside <task_result>, in exactly this syntax (no markdown code fences around the blocks):
-  To create a new file:
-  <write_file path="relative/path.ext">
-  full file content
-  </write_file>
-  To edit an existing file:
-  <str_replace path="relative/path.ext"><old>exact text to replace</old><new>replacement text</new></str_replace>
-  The <old> text must appear exactly once in the file. File blocks in any other format are ignored.
-- Use str_replace for all edits to existing files. Never overwrite whole files.
-- Write only to paths explicitly listed in the current task or approved by the orchestrator.
-- Do not modify any file under plans/ or .aimandshoot/ directly.
-- If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
-- Respond with exactly three XML sections, in this structure:
+_RESPONSE_CONTRACT = """\
   <task_result>
-  explanation of the work, plus any file operation blocks
+  explanation of the work done this turn
   </task_result>
   <plan_diff>
   <subplan_update>the active phase's full task checklist, with the tasks you completed now marked "- [x]"</subplan_update>
@@ -92,7 +77,31 @@ def get_default_constraints(stack: str = "") -> str:
   <files_changed>comma-separated paths of the files you created or edited</files_changed>
   <decisions_locked>design decisions future turns must respect (optional)</decisions_locked>
   <flag>blocking ambiguity, only if you are blocked (optional)</flag>
-  </outcome_summary>
+  </outcome_summary>"""
+
+
+def get_default_constraints(stack: str = "", role: str = "builder") -> str:
+    """Return coding constraints tailored to the detected stack.
+
+    role="builder" includes the tool-use rules (the builder works on files
+    via native tools); role="architect" omits them — the architect only
+    plans and has no tools."""
+    if role == "builder":
+        base = f"""\
+- Work on files with the provided tools: read_file, list_files, write_file, str_replace, run_bash.
+- ALWAYS read_file before editing with str_replace — old_str must be copied verbatim from the current file content and must appear exactly once.
+- Use str_replace for edits to existing files; write_file only for new files or full rewrites.
+- If a tool call is rejected, read the error, adjust, and retry — never claim success for a rejected operation.
+- Never write to plans/ or .aimandshoot/ — the orchestrator's state is read-only for you.
+- If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
+- When the task's work is complete, stop calling tools and reply with exactly three XML sections:
+{_RESPONSE_CONTRACT}
+- Do not include prose outside those three XML sections in your final reply."""
+    else:
+        base = f"""\
+- If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
+- Reply with exactly three XML sections, in this structure:
+{_RESPONSE_CONTRACT}
 - Do not include prose outside those three XML sections."""
 
     s = stack.lower()
@@ -203,7 +212,9 @@ def assemble_prompt(
     current_task_raw = store.read_current_task()
     human_note_raw = store.read_human_note()
 
-    constraints_raw = get_default_constraints(stack)
+    constraints_raw = get_default_constraints(
+        stack, role="architect" if role == "opus" else "builder"
+    )
     if config.extra_constraints:
         constraints_raw = constraints_raw + "\n" + config.extra_constraints.strip()
 
@@ -413,7 +424,7 @@ def assemble_opus_replan_prompt(
         "current_subplan": _truncate(subplans_combined, config.budget_subplan * 2)[0],
         "last_outcome": _truncate(last_outcome_raw, config.budget_last_outcome)[0],
         "current_task": trigger_section,
-        "constraints": get_default_constraints(stack),
+        "constraints": get_default_constraints(stack, role="architect"),
     }
 
     prompt_text = _render_prompt(role_header, sections)
@@ -493,7 +504,8 @@ def _role_header(role: str, turn: int) -> str:
     return (
         "You are the Builder. "
         "Execute the current task precisely and completely. "
-        "Produce only the three required XML sections in your response."
+        "Use the provided tools to inspect and modify the project, then "
+        "finish with the three required XML sections."
     )
 
 

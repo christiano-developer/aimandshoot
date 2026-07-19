@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import anthropic
@@ -138,6 +138,25 @@ _RETRYABLE_STATUS = {429, 500, 502, 503, 529}
 
 
 @dataclass
+class ToolCall:
+    """One tool invocation requested by the model."""
+
+    id: str  # provider call id (Anthropic tool_use id; may be "" for Gemini)
+    name: str
+    input: dict
+
+
+@dataclass
+class ToolResultMessage:
+    """The orchestrator's answer to one ToolCall, sent back to the model."""
+
+    tool_call_id: str
+    name: str
+    output: str
+    is_error: bool = False
+
+
+@dataclass
 class RouterResponse:
     """Result of one model call."""
 
@@ -151,6 +170,9 @@ class RouterResponse:
     provider: str  # "anthropic" | "vertex" | "google" | "vertex-gemini" | "mock"
     cache_write_tokens: int = 0  # tokens written to cache this request
     cache_read_tokens: int = 0  # tokens read from cache this request
+    # Tool calls the model requested this turn (native function calling).
+    # Non-empty ⇒ the caller must answer via ModelConversation.send_tool_results.
+    tool_calls: list = field(default_factory=list)
 
 
 @dataclass
@@ -174,6 +196,10 @@ class RouterConfig:
     # Example: cached_blocks=["stable prefix", "semi-stable middle"]
     #          dynamic_text is sent as the last uncached block.
     cached_blocks: Optional[list] = None
+    # Native tool declarations ({name, description, input_schema} each — the
+    # Anthropic shape; converted for Gemini). Only honoured by
+    # ModelConversation; call_model ignores it.
+    tools: Optional[list] = None
 
 
 # ---------------------------------------------------------------------------
@@ -271,24 +297,7 @@ def call_model(
 
         for attempt in range(config.max_retries + 1):
             try:
-                genai_config_kwargs = {
-                    "max_output_tokens": config.max_tokens,
-                    "temperature": config.temperature,
-                }
-                if config.system_prompt:
-                    genai_config_kwargs["system_instruction"] = config.system_prompt
-                # Thinking must be set explicitly: Gemini models default to
-                # dynamic thinking, and thought tokens count toward
-                # max_output_tokens — left on defaults, thinking can consume
-                # the whole cap and truncate the visible answer.
-                # budget None/0 → disabled; pro-class models cannot fully
-                # disable thinking, so they get the documented 128 minimum.
-                thinking_budget = config.thinking_budget or 0
-                if thinking_budget == 0 and "pro" in model:
-                    thinking_budget = 128
-                genai_config_kwargs["thinking_config"] = types.ThinkingConfig(
-                    thinking_budget=thinking_budget
-                )
+                genai_config_kwargs = _gemini_config_kwargs(config, model)
 
                 response = client.models.generate_content(  # type: ignore
                     model=model,
@@ -297,47 +306,10 @@ def call_model(
                 )
 
                 text = response.text or ""
-                input_tokens = 0
-                output_tokens = 0
-                cached_tokens = 0
-                if response.usage_metadata:
-                    input_tokens = (
-                        getattr(response.usage_metadata, "prompt_token_count", 0) or 0
-                    )
-                    # Thought tokens are billed at the output rate but reported
-                    # separately from candidates_token_count — sum both, or
-                    # thinking usage goes uncounted (and unbudgeted).
-                    output_tokens = (
-                        getattr(response.usage_metadata, "candidates_token_count", 0)
-                        or 0
-                    ) + (
-                        getattr(response.usage_metadata, "thoughts_token_count", 0)
-                        or 0
-                    )
-                    # Implicit-cache hits (byte-identical stable prefix ≥4,096
-                    # tokens). prompt_token_count INCLUDES cached tokens, so
-                    # split them out to bill at the cached-read rate.
-                    cached_tokens = (
-                        getattr(
-                            response.usage_metadata, "cached_content_token_count", 0
-                        )
-                        or 0
-                    )
-                    input_tokens = max(0, input_tokens - cached_tokens)
-
-                cost = _calculate_cost(
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens=cached_tokens,
+                input_tokens, output_tokens, cached_tokens, cost = _gemini_usage(
+                    response, model
                 )
-
-                stop_reason = "unknown"
-                if response.candidates and hasattr(
-                    response.candidates[0], "finish_reason"
-                ):
-                    sr = response.candidates[0].finish_reason
-                    stop_reason = str(getattr(sr, "name", sr))
+                stop_reason = _gemini_stop_reason(response)
 
                 return RouterResponse(
                     text=text,
@@ -487,6 +459,307 @@ def estimate_prompt_cost(
 
 
 # ---------------------------------------------------------------------------
+# ModelConversation — multi-turn tool-use loop
+# ---------------------------------------------------------------------------
+
+
+class ModelConversation:
+    """
+    A multi-turn conversation with one model, with native tool use.
+
+    Unlike call_model (single-shot), a conversation keeps the provider-native
+    message history so the model can call tools, receive their results, and
+    continue. The orchestrator drives the loop for builder turns:
+
+        convo = ModelConversation(model, config=cfg)   # cfg.tools set
+        response = convo.start(prompt_text, cached_blocks=blocks)
+        while response.tool_calls:
+            results = [execute(tc) for tc in response.tool_calls]
+            response = convo.send_tool_results(results)
+
+    The history lives only for the lifetime of this object (one turn) —
+    the filesystem plan store remains the only cross-turn state.
+
+    Providers: "anthropic" / "vertex" / "mock" share the messages.create path
+    (tool_use / tool_result content blocks); "google" / "vertex-gemini" use
+    generate_content (function_call parts / function_response parts).
+    """
+
+    def __init__(
+        self,
+        model: str,
+        config: Optional[RouterConfig] = None,
+        api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        vertex_project_id: Optional[str] = None,
+        vertex_region: Optional[str] = None,
+    ) -> None:
+        if model not in VALID_MODELS:
+            raise ValueError(
+                f"Unknown model '{model}'. Must be one of: {VALID_MODELS}"
+            )
+        self.model = model
+        self.config = config or RouterConfig()
+        self.provider = _resolve_provider(provider)
+        self._client = _build_client(
+            self.provider,
+            api_key,
+            vertex_project_id,
+            vertex_region,
+            timeout=self.config.timeout,
+        )
+        self._history: list = []  # provider-native messages / contents
+        self._anthropic_cached = False
+
+    # -- public ---------------------------------------------------------
+
+    def start(
+        self, prompt_text: str, cached_blocks: Optional[list] = None
+    ) -> RouterResponse:
+        """Send the opening user prompt and return the first response."""
+        if self.provider in ("google", "vertex-gemini"):
+            from google.genai import types
+
+            # Gemini implicit caching hits on a byte-identical prefix, so the
+            # stable blocks are joined ahead of the dynamic text — same as
+            # call_model.
+            full_prompt = ("".join(cached_blocks) if cached_blocks else "") + (
+                prompt_text or ""
+            )
+            self._history.append(
+                types.Content(role="user", parts=[types.Part(text=full_prompt)])
+            )
+            return self._call_gemini()
+
+        effective_cached = (
+            cached_blocks
+            if (self.provider == "anthropic" and cached_blocks)
+            else None
+        )
+        # The cache_control breakpoints live in this first message; the beta
+        # header must accompany every request of the conversation.
+        self._anthropic_cached = bool(effective_cached)
+        self._history.append(
+            {"role": "user", "content": _build_content(prompt_text, effective_cached)}
+        )
+        return self._call_anthropic()
+
+    def send_tool_results(self, results: list[ToolResultMessage]) -> RouterResponse:
+        """Answer the model's pending tool calls and return its next response."""
+        if self.provider in ("google", "vertex-gemini"):
+            from google.genai import types
+
+            parts = [
+                types.Part.from_function_response(
+                    name=r.name,
+                    response=(
+                        {"error": r.output} if r.is_error else {"output": r.output}
+                    ),
+                )
+                for r in results
+            ]
+            self._history.append(types.Content(role="user", parts=parts))
+            return self._call_gemini()
+
+        blocks = [
+            {
+                "type": "tool_result",
+                "tool_use_id": r.tool_call_id,
+                "content": r.output,
+                "is_error": r.is_error,
+            }
+            for r in results
+        ]
+        self._history.append({"role": "user", "content": blocks})
+        return self._call_anthropic()
+
+    # -- provider calls (retry loops mirror call_model) -----------------
+
+    def _call_anthropic(self) -> RouterResponse:
+        config = self.config
+        last_error: Optional[Exception] = None
+        retries = 0
+
+        for attempt in range(config.max_retries + 1):
+            try:
+                kwargs: dict = {
+                    "model": self.model,
+                    "max_tokens": config.max_tokens,
+                    # Snapshot — the history keeps growing after this call.
+                    "messages": list(self._history),
+                }
+                if config.system_prompt:
+                    kwargs["system"] = config.system_prompt
+                if config.thinking_budget:
+                    kwargs["thinking"] = {
+                        "type": "enabled",
+                        "budget_tokens": config.thinking_budget,
+                    }
+                if config.tools:
+                    kwargs["tools"] = config.tools
+                if self._anthropic_cached:
+                    kwargs["extra_headers"] = {
+                        "anthropic-beta": "prompt-caching-2024-07-31"
+                    }
+
+                response = self._client.messages.create(**kwargs)  # type: ignore
+
+                # Keep the assistant message (including tool_use and thinking
+                # blocks) in the history — the API requires it verbatim ahead
+                # of the tool_result message.
+                self._history.append(
+                    {"role": "assistant", "content": response.content}
+                )
+
+                cache_write = (
+                    getattr(response.usage, "cache_creation_input_tokens", 0) or 0
+                )
+                cache_read = (
+                    getattr(response.usage, "cache_read_input_tokens", 0) or 0
+                )
+                cost = _calculate_cost(
+                    self.model,
+                    response.usage.input_tokens,
+                    response.usage.output_tokens,
+                    cache_write,
+                    cache_read,
+                )
+                return RouterResponse(
+                    text=_extract_text(response),
+                    model=self.model,
+                    input_tokens=response.usage.input_tokens,
+                    output_tokens=response.usage.output_tokens,
+                    cost=cost,
+                    retries=retries,
+                    stop_reason=response.stop_reason or "unknown",
+                    provider=self.provider,
+                    cache_write_tokens=cache_write,
+                    cache_read_tokens=cache_read,
+                    tool_calls=_anthropic_tool_calls(response),
+                )
+
+            except anthropic.RateLimitError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="rate_limit")
+            except anthropic.APIStatusError as e:
+                if e.status_code in _RETRYABLE_STATUS:
+                    last_error = e
+                    retries += 1
+                    if attempt < config.max_retries:
+                        _backoff(
+                            attempt,
+                            config.base_backoff,
+                            reason=f"status_{e.status_code}",
+                        )
+                else:
+                    raise RouterError(
+                        f"Non-retryable API error {e.status_code}: {e.message}"
+                    ) from e
+            except anthropic.APITimeoutError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="timeout")
+            except anthropic.APIConnectionError as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="connection_error")
+
+        raise RouterError(
+            f"All {config.max_retries + 1} attempts to {self.model} "
+            f"({self.provider}) failed. Last error: {last_error}"
+        ) from last_error
+
+    def _call_gemini(self) -> RouterResponse:
+        from google.genai import types
+
+        try:
+            from google.genai.errors import APIError as GenAIError  # type: ignore
+        except ImportError:
+
+            class GenAIError(Exception):  # type: ignore
+                pass
+
+        config = self.config
+        last_error: Optional[Exception] = None
+        retries = 0
+
+        for attempt in range(config.max_retries + 1):
+            try:
+                genai_config_kwargs = _gemini_config_kwargs(config, self.model)
+                if config.tools:
+                    genai_config_kwargs["tools"] = [
+                        types.Tool(
+                            function_declarations=[
+                                types.FunctionDeclaration(
+                                    name=t["name"],
+                                    description=t.get("description", ""),
+                                    parameters=t.get("input_schema"),
+                                )
+                                for t in config.tools
+                            ]
+                        )
+                    ]
+
+                response = self._client.models.generate_content(  # type: ignore
+                    model=self.model,
+                    # Snapshot — the history keeps growing after this call.
+                    contents=list(self._history),
+                    config=types.GenerateContentConfig(**genai_config_kwargs),
+                )
+
+                content = None
+                if response.candidates:
+                    content = getattr(response.candidates[0], "content", None)
+                if content is not None:
+                    # Keep the model's turn (function_call parts included) in
+                    # the history ahead of the function_response message.
+                    self._history.append(content)
+
+                input_tokens, output_tokens, cached_tokens, cost = _gemini_usage(
+                    response, self.model
+                )
+                return RouterResponse(
+                    text=response.text or "",
+                    model=self.model,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost=cost,
+                    retries=retries,
+                    stop_reason=_gemini_stop_reason(response),
+                    provider=self.provider,
+                    cache_read_tokens=cached_tokens,
+                    tool_calls=_gemini_tool_calls(content),
+                )
+
+            except GenAIError as e:
+                code = getattr(e, "code", None)
+                if code == 429 or code in _RETRYABLE_STATUS:
+                    last_error = e
+                    retries += 1
+                    if attempt < config.max_retries:
+                        _backoff(attempt, config.base_backoff, reason=f"status_{code}")
+                else:
+                    raise RouterError(
+                        f"Non-retryable API error {code}: "
+                        f"{getattr(e, 'message', str(e))}"
+                    ) from e
+            except Exception as e:
+                last_error = e
+                retries += 1
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="unknown_error")
+
+        raise RouterError(
+            f"All {config.max_retries + 1} attempts to {self.model} "
+            f"({self.provider}) failed. Last error: {last_error}"
+        ) from last_error
+
+
+# ---------------------------------------------------------------------------
 # Provider resolution and client construction
 # ---------------------------------------------------------------------------
 
@@ -611,6 +884,94 @@ def _build_client(
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _gemini_config_kwargs(config: RouterConfig, model: str) -> dict:
+    """Build GenerateContentConfig kwargs shared by call_model and
+    ModelConversation.
+
+    Thinking must be set explicitly: Gemini models default to dynamic
+    thinking, and thought tokens count toward max_output_tokens — left on
+    defaults, thinking can consume the whole cap and truncate the visible
+    answer. budget None/0 → disabled; pro-class models cannot fully disable
+    thinking, so they get the documented 128 minimum."""
+    from google.genai import types
+
+    kwargs: dict = {
+        "max_output_tokens": config.max_tokens,
+        "temperature": config.temperature,
+    }
+    if config.system_prompt:
+        kwargs["system_instruction"] = config.system_prompt
+    thinking_budget = config.thinking_budget or 0
+    if thinking_budget == 0 and "pro" in model:
+        thinking_budget = 128
+    kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+    return kwargs
+
+
+def _gemini_usage(response, model: str) -> tuple[int, int, int, float]:
+    """Extract (input_tokens, output_tokens, cached_tokens, cost) from a
+    Gemini response.
+
+    Thought tokens are billed at the output rate but reported separately from
+    candidates_token_count — sum both, or thinking usage goes uncounted (and
+    unbudgeted). prompt_token_count INCLUDES implicit-cache hits, so cached
+    tokens are split out to bill at the cached-read rate."""
+    input_tokens = 0
+    output_tokens = 0
+    cached_tokens = 0
+    if response.usage_metadata:
+        input_tokens = (
+            getattr(response.usage_metadata, "prompt_token_count", 0) or 0
+        )
+        output_tokens = (
+            getattr(response.usage_metadata, "candidates_token_count", 0) or 0
+        ) + (getattr(response.usage_metadata, "thoughts_token_count", 0) or 0)
+        cached_tokens = (
+            getattr(response.usage_metadata, "cached_content_token_count", 0) or 0
+        )
+        input_tokens = max(0, input_tokens - cached_tokens)
+    cost = _calculate_cost(
+        model, input_tokens, output_tokens, cache_read_tokens=cached_tokens
+    )
+    return input_tokens, output_tokens, cached_tokens, cost
+
+
+def _gemini_stop_reason(response) -> str:
+    if response.candidates and hasattr(response.candidates[0], "finish_reason"):
+        sr = response.candidates[0].finish_reason
+        return str(getattr(sr, "name", sr))
+    return "unknown"
+
+
+def _gemini_tool_calls(content) -> list:
+    """Extract ToolCalls from a Gemini candidate Content's function_call parts."""
+    calls = []
+    for part in getattr(content, "parts", None) or []:
+        fc = getattr(part, "function_call", None)
+        if fc is not None and getattr(fc, "name", None):
+            calls.append(
+                ToolCall(
+                    id=str(getattr(fc, "id", "") or ""),
+                    name=fc.name,
+                    input=dict(getattr(fc, "args", None) or {}),
+                )
+            )
+    return calls
+
+
+def _anthropic_tool_calls(response) -> list:
+    """Extract ToolCalls from an Anthropic response's tool_use blocks."""
+    return [
+        ToolCall(
+            id=getattr(block, "id", "") or "",
+            name=block.name,
+            input=dict(getattr(block, "input", None) or {}),
+        )
+        for block in response.content
+        if getattr(block, "type", "") == "tool_use"
+    ]
 
 
 def _build_content(dynamic_text: str, cached_blocks: Optional[list]) -> list | str:

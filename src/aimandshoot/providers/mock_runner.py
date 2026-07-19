@@ -361,10 +361,16 @@ def test_get_all_empty():
             (
                 "str_replace",
                 "src/api.py",
-                'if __name__ == "__main__":'
-                if "if __name__" in ""
-                else "    return jsonify(todo.to_dict())\n",
+                # Unique anchor — "return jsonify(todo.to_dict())" alone
+                # appears twice in api.py, which fails the exactly-once check.
                 '''\
+    todo.mark_done()
+    storage.save(todo)
+    return jsonify(todo.to_dict())
+''',
+                '''\
+    todo.mark_done()
+    storage.save(todo)
     return jsonify(todo.to_dict())
 
 
@@ -426,37 +432,26 @@ if __name__ == "__main__":
 
 
 # ---------------------------------------------------------------------------
-# Response builder
+# Response builders
 # ---------------------------------------------------------------------------
 
 
-def _build_response(turn_data: tuple) -> str:
-    """Convert a turn script tuple into XML the orchestrator can parse."""
+def _build_final_xml(turn_data: tuple) -> str:
+    """Build the final three-section XML for a script turn. File operations
+    are NOT embedded — they were already made as tool calls on the first leg
+    of the turn; task_result carries only the explanation."""
     what_done = turn_data[0]
     operations = turn_data[1]
     subplan = turn_data[2] if len(turn_data) > 2 else ""
     next_task = turn_data[3] if len(turn_data) > 3 else "continue"
-    is_failing = turn_data[4] if len(turn_data) > 4 else False
     flag_text = turn_data[5] if len(turn_data) > 5 else None
 
-    # Build task_result with file operations
-    ops_xml = ""
-    files_changed = []
-    for op in operations:
-        if op[0] == "write_file":
-            _, path, content = op
-            ops_xml += f'<write_file path="{path}">{content}</write_file>\n'
-            files_changed.append(path)
-        elif op[0] == "str_replace":
-            _, path, old, new = op
-            ops_xml += f'<str_replace path="{path}"><old>{old}</old><new>{new}</new></str_replace>\n'
-            files_changed.append(path)
-
+    files_changed = [op[1] for op in operations]
     files_xml = "\n".join(f"- {f}" for f in files_changed)
     flag_xml = f"<flag>{flag_text}</flag>" if flag_text else ""
 
     return (
-        f"<task_result>{ops_xml}</task_result>\n"
+        f"<task_result>{what_done}</task_result>\n"
         f"<plan_diff>"
         f"<subplan_update>{subplan}</subplan_update>"
         f"<master_plan_changed>false</master_plan_changed>"
@@ -470,6 +465,35 @@ def _build_response(turn_data: tuple) -> str:
     )
 
 
+def _tool_use_blocks(turn_data: tuple) -> list:
+    """Build Anthropic-shaped tool_use content blocks for a turn's file ops."""
+    blocks = []
+    for i, op in enumerate(turn_data[1]):
+        if op[0] == "write_file":
+            _, path, content = op
+            tool_input = {"path": path, "content": content}
+        else:  # str_replace
+            _, path, old, new = op
+            tool_input = {"path": path, "old_str": old, "new_str": new}
+        blocks.append(
+            types.SimpleNamespace(
+                type="tool_use",
+                id=f"mock_tu_{i}",
+                name=op[0],
+                input=tool_input,
+            )
+        )
+    return blocks
+
+
+def _final_response(turn_data: tuple) -> object:
+    r = types.SimpleNamespace()
+    r.content = [types.SimpleNamespace(type="text", text=_build_final_xml(turn_data))]
+    r.usage = types.SimpleNamespace(input_tokens=1200, output_tokens=800)
+    r.stop_reason = "end_turn"
+    return r
+
+
 # ---------------------------------------------------------------------------
 # Smart mock client
 # ---------------------------------------------------------------------------
@@ -477,8 +501,16 @@ def _build_response(turn_data: tuple) -> str:
 
 class SmartMockClient:
     """
-    Scripted mock — plays through a realistic todo app build scenario.
-    Each call advances to the next turn in the script.
+    Scripted mock — plays through a realistic todo app build scenario using
+    the native tool-use conversation shape:
+
+      leg 1 (user prompt)        → tool_use blocks for the turn's file ops
+      leg 2 (tool_result blocks) → final three-section XML
+
+    Which leg is being requested is read from the message history (a fresh
+    client is built per turn, so no counter can survive between calls); the
+    script turn number comes from the plan store's session turn, falling
+    back to an internal counter when no store is available.
     """
 
     def __init__(self, plan_store=None) -> None:
@@ -489,27 +521,57 @@ class SmartMockClient:
     def messages(self):
         return _Messages(self)
 
+    def _script_turn(self, advance: bool) -> int:
+        turn = 0
+        if self._plan_store is not None:
+            try:
+                turn = int(self._plan_store.read_session().get("turn", 0) or 0)
+            except Exception:
+                turn = 0
+        if turn <= 0:
+            if advance:
+                self._turn += 1
+            turn = max(self._turn, 1)
+        return ((turn - 1) % len(_TURN_SCRIPTS)) + 1
+
 
 class _Messages:
     def __init__(self, client: SmartMockClient) -> None:
         self._client = client
+
+    @staticmethod
+    def _has_tool_results(messages: list) -> bool:
+        if not messages:
+            return False
+        content = messages[-1].get("content") if isinstance(messages[-1], dict) else None
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        )
 
     def create(self, **kwargs) -> object:
         import time
 
         time.sleep(0.4)  # simulate network latency
 
-        self._client._turn += 1
-        script_turn = ((self._client._turn - 1) % len(_TURN_SCRIPTS)) + 1
+        messages = kwargs.get("messages") or []
+        second_leg = self._has_tool_results(messages)
+        script_turn = self._client._script_turn(advance=not second_leg)
         turn_fn = _TURN_SCRIPTS.get(script_turn)
         turn_data = turn_fn() if turn_fn else ("No-op turn.", [], "", "done")
 
-        text = _build_response(turn_data)
+        # Tool-use only makes sense when the caller declared tools (the
+        # builder's ModelConversation). Single-shot call_model (architect
+        # init / replan) gets the final XML straight away, as do the second
+        # leg of a turn and turns with no file ops.
+        if second_leg or not turn_data[1] or "tools" not in kwargs:
+            return _final_response(turn_data)
 
         r = types.SimpleNamespace()
-        r.content = [types.SimpleNamespace(text=text)]
-        r.usage = types.SimpleNamespace(input_tokens=1200, output_tokens=800)
-        r.stop_reason = "end_turn"
+        r.content = _tool_use_blocks(turn_data)
+        r.usage = types.SimpleNamespace(input_tokens=1200, output_tokens=400)
+        r.stop_reason = "tool_use"
         return r
 
 

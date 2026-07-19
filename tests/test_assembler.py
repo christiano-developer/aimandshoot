@@ -164,14 +164,22 @@ class TestConstraints:
         c = get_default_constraints("")
         assert "docstring" in c
 
-    def test_file_op_syntax_documented(self):
-        """Every prompt must show the exact write_file/str_replace XML shape —
-        a live model has no other way to learn the extraction format."""
+    def test_tool_use_rules_documented(self):
+        """Builder prompts must teach the tool workflow — read before
+        str_replace, verbatim old_str, and rejection handling."""
         c = get_default_constraints("")
-        assert '<write_file path="relative/path.ext">' in c
-        assert "</write_file>" in c
-        assert '<str_replace path="relative/path.ext"><old>' in c
-        assert "code fences" in c
+        assert "read_file" in c
+        assert "verbatim" in c
+        assert "exactly once" in c
+        assert "rejected" in c
+
+    def test_architect_constraints_omit_tool_rules(self):
+        """The architect has no tools — its constraints must not claim it
+        does, but must still carry the three-section response contract."""
+        c = get_default_constraints("", role="architect")
+        assert "read_file" not in c
+        assert "<subplan_update>" in c
+        assert "three XML sections" in c
 
     def test_response_template_documents_inner_tags(self):
         """The three sections' inner tags must be shown — models omit
@@ -186,8 +194,8 @@ class TestConstraints:
         ):
             assert tag in c, tag
 
-    def test_file_op_syntax_survives_budget(self):
-        """The syntax block must fit the constraints budget untruncated."""
+    def test_constraints_fit_budget(self):
+        """The full constraints block must fit its budget untruncated."""
         from aimandshoot.prompts.assembler import BUDGET_CONSTRAINTS, _estimate_tokens
 
         c = get_default_constraints("javascript")

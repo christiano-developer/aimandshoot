@@ -513,6 +513,281 @@ class TestThinkingWiring:
 
 
 # ======================================================================
+# ModelConversation — native tool-use loop
+# ======================================================================
+
+
+class TestModelConversationAnthropic:
+    @staticmethod
+    def _tool_use_response():
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    type="tool_use",
+                    id="tu_1",
+                    name="read_file",
+                    input={"path": "app.js"},
+                )
+            ],
+            usage=SimpleNamespace(
+                input_tokens=100,
+                output_tokens=20,
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=0,
+            ),
+            stop_reason="tool_use",
+        )
+
+    @staticmethod
+    def _final_response():
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            content=[
+                SimpleNamespace(type="text", text="<task_result>done</task_result>")
+            ],
+            usage=SimpleNamespace(
+                input_tokens=150,
+                output_tokens=40,
+                cache_creation_input_tokens=0,
+                cache_read_input_tokens=0,
+            ),
+            stop_reason="end_turn",
+        )
+
+    def _convo(self, responses, tools=None):
+        from aimandshoot.providers.router import ModelConversation
+
+        client = MagicMock()
+        client.messages.create.side_effect = responses
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            convo = ModelConversation(
+                SONNET,
+                config=RouterConfig(tools=tools),
+                provider="anthropic",
+                api_key="k",
+            )
+        return convo, client
+
+    def test_tool_round_trip(self):
+        from aimandshoot.providers.router import ToolResultMessage
+        from aimandshoot.tools.schemas import BUILDER_TOOL_SCHEMAS
+
+        convo, client = self._convo(
+            [self._tool_use_response(), self._final_response()],
+            tools=BUILDER_TOOL_SCHEMAS,
+        )
+
+        r1 = convo.start("prompt")
+        assert len(r1.tool_calls) == 1
+        assert r1.tool_calls[0].name == "read_file"
+        assert r1.tool_calls[0].id == "tu_1"
+        assert r1.tool_calls[0].input == {"path": "app.js"}
+        first_kwargs = client.messages.create.call_args.kwargs
+        assert first_kwargs["tools"] == BUILDER_TOOL_SCHEMAS
+        assert len(first_kwargs["messages"]) == 1
+
+        r2 = convo.send_tool_results(
+            [ToolResultMessage("tu_1", "read_file", "file content")]
+        )
+        assert r2.text == "<task_result>done</task_result>"
+        assert r2.tool_calls == []
+        # History: user prompt, assistant tool_use, user tool_result.
+        second_kwargs = client.messages.create.call_args.kwargs
+        messages = second_kwargs["messages"]
+        assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+        result_block = messages[2]["content"][0]
+        assert result_block == {
+            "type": "tool_result",
+            "tool_use_id": "tu_1",
+            "content": "file content",
+            "is_error": False,
+        }
+
+    def test_error_result_marked(self):
+        from aimandshoot.providers.router import ToolResultMessage
+
+        convo, client = self._convo(
+            [self._tool_use_response(), self._final_response()],
+            tools=[{"name": "read_file"}],
+        )
+        convo.start("prompt")
+        convo.send_tool_results(
+            [ToolResultMessage("tu_1", "read_file", "old_str not found", is_error=True)]
+        )
+        block = client.messages.create.call_args.kwargs["messages"][2]["content"][0]
+        assert block["is_error"] is True
+
+    def test_no_tools_kwarg_without_tools(self):
+        convo, client = self._convo([self._final_response()])
+        convo.start("prompt")
+        assert "tools" not in client.messages.create.call_args.kwargs
+
+
+class TestModelConversationGemini:
+    @staticmethod
+    def _gemini_env(monkeypatch, responses):
+        """Install a fake google.genai rich enough for the conversation API
+        (Content/Part/Tool/FunctionDeclaration) and return (captured, client)."""
+        import sys
+        import types as pytypes
+        from types import SimpleNamespace
+
+        captured: dict = {}
+
+        def _generate_content_config(**kw):
+            captured.update(kw)
+            return SimpleNamespace(**kw)
+
+        class _Part(SimpleNamespace):
+            @staticmethod
+            def from_function_response(name, response):
+                return SimpleNamespace(
+                    function_response={"name": name, "response": response}
+                )
+
+        fake_genai = pytypes.ModuleType("google.genai")
+        fake_genai.types = SimpleNamespace(
+            GenerateContentConfig=_generate_content_config,
+            ThinkingConfig=lambda **kw: ("thinking_config", kw),
+            Content=lambda **kw: SimpleNamespace(**kw),
+            Part=_Part,
+            Tool=lambda **kw: SimpleNamespace(**kw),
+            FunctionDeclaration=lambda **kw: SimpleNamespace(**kw),
+        )
+        fake_google = pytypes.ModuleType("google")
+        fake_google.genai = fake_genai
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+        client = MagicMock()
+        client.models.generate_content.side_effect = responses
+        return captured, client
+
+    @staticmethod
+    def _fc_response():
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            text=None,
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        role="model",
+                        parts=[
+                            SimpleNamespace(
+                                function_call=SimpleNamespace(
+                                    name="read_file",
+                                    args={"path": "app.js"},
+                                    id=None,
+                                )
+                            )
+                        ],
+                    ),
+                    finish_reason=SimpleNamespace(name="STOP"),
+                )
+            ],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=100,
+                candidates_token_count=10,
+                cached_content_token_count=0,
+            ),
+        )
+
+    @staticmethod
+    def _final_response():
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            text="<task_result>done</task_result>",
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        role="model",
+                        parts=[
+                            SimpleNamespace(
+                                text="<task_result>done</task_result>",
+                                function_call=None,
+                            )
+                        ],
+                    ),
+                    finish_reason=SimpleNamespace(name="STOP"),
+                )
+            ],
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=150,
+                candidates_token_count=40,
+                cached_content_token_count=0,
+            ),
+        )
+
+    def test_function_call_round_trip(self, monkeypatch):
+        from aimandshoot.providers.router import (
+            ModelConversation,
+            ToolResultMessage,
+        )
+        from aimandshoot.tools.schemas import BUILDER_TOOL_SCHEMAS
+
+        captured, client = self._gemini_env(
+            monkeypatch, [self._fc_response(), self._final_response()]
+        )
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            convo = ModelConversation(
+                GEMINI_3_5_FLASH,
+                config=RouterConfig(tools=BUILDER_TOOL_SCHEMAS),
+                provider="google",
+            )
+
+        r1 = convo.start("prompt", cached_blocks=["stable "])
+        assert len(r1.tool_calls) == 1
+        assert r1.tool_calls[0].name == "read_file"
+        assert r1.tool_calls[0].input == {"path": "app.js"}
+        # Tool declarations converted from the neutral schemas.
+        decls = captured["tools"][0].function_declarations
+        assert [d.name for d in decls] == [t["name"] for t in BUILDER_TOOL_SCHEMAS]
+        # Cached prefix joined ahead of the dynamic text.
+        first_contents = client.models.generate_content.call_args.kwargs["contents"]
+        assert first_contents[0].parts[0].text == "stable prompt"
+
+        r2 = convo.send_tool_results(
+            [ToolResultMessage("", "read_file", "file content")]
+        )
+        assert r2.text == "<task_result>done</task_result>"
+        assert r2.tool_calls == []
+        # History: user prompt, model function_call turn, function response.
+        contents = client.models.generate_content.call_args.kwargs["contents"]
+        assert len(contents) == 3
+        assert contents[1].role == "model"
+        fr = contents[2].parts[0].function_response
+        assert fr == {"name": "read_file", "response": {"output": "file content"}}
+
+    def test_error_result_sent_as_error(self, monkeypatch):
+        from aimandshoot.providers.router import (
+            ModelConversation,
+            ToolResultMessage,
+        )
+
+        captured, client = self._gemini_env(
+            monkeypatch, [self._fc_response(), self._final_response()]
+        )
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            convo = ModelConversation(
+                GEMINI_3_5_FLASH,
+                config=RouterConfig(tools=[{"name": "read_file"}]),
+                provider="google",
+            )
+        convo.start("prompt")
+        convo.send_tool_results(
+            [ToolResultMessage("", "read_file", "not found", is_error=True)]
+        )
+        contents = client.models.generate_content.call_args.kwargs["contents"]
+        fr = contents[2].parts[0].function_response
+        assert fr == {"name": "read_file", "response": {"error": "not found"}}
+
+
+# ======================================================================
 # Provider model menus
 # ======================================================================
 

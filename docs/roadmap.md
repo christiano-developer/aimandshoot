@@ -135,3 +135,30 @@ Make initialization robust and completely dynamic. The user should not have to s
 - Live smoke (needs a key, free tier suffices): one `generate_content` call per registered model ID to
   confirm IDs are accepted; one repeated ≥4,096-token prompt to observe `cached_content_token_count > 0`.
 - End-to-end: `PROVIDER=google aimandshoot init/start` against a scratch project.
+
+---
+
+## New Modification: Native Tool-Use Editing (Option B — replaces inline file-op XML)
+
+**Why:** live runs proved the single-shot design cannot edit files — the builder never sees
+file contents, so every `str_replace` is hallucinated ("old_str not found" on 100% of live
+attempts) and cross-file references drift (JS targeting DOM IDs the HTML doesn't have).
+A wasted turn costs ~50× more than sending the file would have. Fix the mechanism, not the caps.
+
+### Phase 1: Builder turn = native function-calling conversation ✅ (2026-07-19)
+- Builder tools (`read_file`, `list_files`, `write_file`, `str_replace`, `run_bash`) declared
+  natively to Anthropic (tool_use) and Gemini (function_call) via `ModelConversation` in the router.
+- The orchestrator executes each requested call under the existing safety guards and returns the
+  result — including rejection reasons, so the model self-corrects mid-turn. Iteration cap +
+  in-loop budget enforcement; failed turns roll back their unapproved writes.
+- Final response remains the three-section XML contract; one approval gate per turn, unchanged.
+- Dev-log/outcome "Files:" lines ground-truthed from applied operations, not model claims.
+
+### Phase 2: Structured output for the plan contract
+- Replace regex-parsed `<plan_diff>` / `<outcome_summary>` with provider structured output
+  (Gemini `response_schema` / Anthropic tool-forced JSON); delete `prompts/parser.py` regexes.
+
+### Phase 3: Engine-side verification drives auto mode
+- A task is "done" only on engine evidence: applied file ops, tests when present, and a cheap
+  cross-file reference lint (IDs/classes used in JS/CSS exist in HTML). Model claims never
+  advance the plan on their own.

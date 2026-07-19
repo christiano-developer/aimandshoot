@@ -178,6 +178,170 @@ class TestApplyFileChanges:
 
 
 # ======================================================================
+# Builder tool loop
+# ======================================================================
+
+_FINAL_XML = (
+    "<task_result>done</task_result>"
+    "<plan_diff><subplan_update>- [x] t\n- [ ] u</subplan_update>"
+    "<next_task>next</next_task></plan_diff>"
+    "<outcome_summary><what_was_done>did</what_was_done>"
+    "<files_changed>claimed.txt</files_changed></outcome_summary>"
+)
+
+
+def _resp(text="", tool_calls=None, stop_reason="end_turn"):
+    from aimandshoot.providers.router import RouterResponse
+
+    return RouterResponse(
+        text=text,
+        model="m",
+        input_tokens=10,
+        output_tokens=5,
+        cost=0.0,
+        retries=0,
+        stop_reason=stop_reason,
+        provider="mock",
+        tool_calls=tool_calls or [],
+    )
+
+
+class _FakeConvo:
+    """Scripted ModelConversation double — repeats the last response when
+    the script runs out (used to exercise the iteration cap)."""
+
+    script: list = []
+    last: "_FakeConvo | None" = None
+
+    def __init__(self, model, config=None, api_key=None, **kwargs):
+        self.config = config
+        self.sent_results: list = []
+        self._i = 0
+        type(self).last = self
+
+    def start(self, prompt_text, cached_blocks=None):
+        return self._next()
+
+    def send_tool_results(self, results):
+        self.sent_results.append(results)
+        return self._next()
+
+    def _next(self):
+        resp = self.script[min(self._i, len(self.script) - 1)]
+        self._i += 1
+        return resp
+
+
+class TestBuilderToolLoop:
+    @pytest.fixture
+    def loop_orch(self, tmp_path: Path, monkeypatch) -> Orchestrator:
+        import aimandshoot.engine.orchestrator as orch_mod
+
+        cfg = OrchestratorConfig(
+            root=tmp_path, api_key="k", dashboard_enabled=False
+        )
+        orch = Orchestrator(cfg)
+        orch.store.initialise()
+        orch.store.write_master_plan("# Goal")
+        orch.store.write_subplan(1, "# P1\n\n- [ ] t\n- [ ] u\n")
+        orch.store.update_session(active_phase=1, status="idle")
+        orch.store.write_current_task("do t")
+        monkeypatch.setattr(orch_mod, "ModelConversation", _FakeConvo)
+        monkeypatch.setattr(
+            orch_mod,
+            "request_approval",
+            lambda summary, mode: SimpleNamespace(
+                decision=orch_mod.Decision.APPROVE,
+                reject_note=None,
+                edited_files=None,
+            ),
+        )
+        return orch
+
+    def test_write_applied_and_ok_fed_back(self, loop_orch: Orchestrator):
+        from aimandshoot.providers.router import ToolCall
+
+        _FakeConvo.script = [
+            _resp(
+                tool_calls=[
+                    ToolCall("t1", "write_file", {"path": "hello.txt", "content": "hi"})
+                ]
+            ),
+            _resp(text=_FINAL_XML),
+        ]
+        assert loop_orch._execute_turn() is True
+        assert (loop_orch.config.root / "hello.txt").read_text() == "hi"
+        result = _FakeConvo.last.sent_results[0][0]
+        assert not result.is_error
+        assert "OK" in result.output
+
+    def test_rejection_reason_fed_back(self, loop_orch: Orchestrator):
+        from aimandshoot.providers.router import ToolCall
+
+        _FakeConvo.script = [
+            _resp(
+                tool_calls=[
+                    ToolCall(
+                        "t1",
+                        "str_replace",
+                        {"path": "missing.js", "old_str": "a", "new_str": "b"},
+                    )
+                ]
+            ),
+            _resp(text=_FINAL_XML),
+        ]
+        assert loop_orch._execute_turn() is True
+        result = _FakeConvo.last.sent_results[0][0]
+        assert result.is_error
+        assert result.output  # the reason, not silence
+
+    def test_read_file_returns_content(self, loop_orch: Orchestrator):
+        from aimandshoot.providers.router import ToolCall
+
+        (loop_orch.config.root / "app.js").write_text("const x = 1;\n")
+        _FakeConvo.script = [
+            _resp(tool_calls=[ToolCall("t1", "read_file", {"path": "app.js"})]),
+            _resp(text=_FINAL_XML),
+        ]
+        loop_orch._execute_turn()
+        result = _FakeConvo.last.sent_results[0][0]
+        assert result.output == "const x = 1;\n"
+
+    def test_iteration_cap_fails_turn(self, loop_orch: Orchestrator):
+        from aimandshoot.providers.router import ToolCall
+
+        _FakeConvo.script = [
+            _resp(tool_calls=[ToolCall("t1", "read_file", {"path": "nope"})]),
+        ]
+        assert loop_orch._execute_turn() is True
+        # The turn must fail into the retry path, not hang or approve a no-op.
+        retry_counts = loop_orch.store.read_session().get("retry_counts", {})
+        assert retry_counts
+        calls = _FakeConvo.last
+        assert len(calls.sent_results) == Orchestrator._MAX_TOOL_ITERATIONS
+        # The last batch tells the model its tool budget is gone.
+        assert "exhausted" in calls.sent_results[-1][-1].output
+
+    def test_dev_log_files_are_ground_truth(self, loop_orch: Orchestrator):
+        """The AI_LOG Files line must record what was applied, not the
+        model's files_changed claim (which says claimed.txt)."""
+        from aimandshoot.providers.router import ToolCall
+
+        _FakeConvo.script = [
+            _resp(
+                tool_calls=[
+                    ToolCall("t1", "write_file", {"path": "real.txt", "content": "x"})
+                ]
+            ),
+            _resp(text=_FINAL_XML),
+        ]
+        loop_orch._execute_turn()
+        ai_log = (loop_orch.config.root / "AI_LOG.md").read_text()
+        assert "**Files:** real.txt" in ai_log
+        assert "claimed.txt" not in ai_log
+
+
+# ======================================================================
 # Dashboard plan parsing
 # ======================================================================
 
