@@ -42,6 +42,7 @@ COMPLETED_FILE = PLANS_DIR / "completed.md"
 SESSION_FILE = META_DIR / "session.json"
 AUDIT_FILE = META_DIR / "audit.jsonl"
 HUMAN_NOTE_FILE = PLANS_DIR / "human_note.md"
+ARCHIVE_DIR = PLANS_DIR / "archive"
 
 # Human-readable development logs the agent maintains in the TARGET project
 # (newest entries first). Blacklisted from model writes like the plan store.
@@ -222,6 +223,60 @@ class PlanStore:
             except ValueError:
                 pass
         return sorted(phases)
+
+    def archive_plans(self) -> Optional[Path]:
+        """Retire the current plan so a new goal can be planned in place.
+
+        Moves the master plan, current task, completed log and every subplan
+        into `plans/archive/<UTC stamp>/`, then resets the phase pointer and
+        retry counts. Returns the archive directory, or None when there was no
+        plan to archive.
+
+        The turn counter and cost are deliberately preserved: `outcomes/
+        turn_NNNN.md` and `snapshots/turn_NNNN/` are keyed by turn number, so
+        restarting at 1 would overwrite the previous plan's records and leave
+        rollback restoring a mix of two plans. Archiving retires the *plan*,
+        not the ledger — the audit log stays append-only across goals.
+        """
+        with self._lock:
+            movable = [
+                p
+                for p in (
+                    self.root / MASTER_PLAN_FILE,
+                    self.root / CURRENT_TASK_FILE,
+                    self.root / COMPLETED_FILE,
+                    self.root / HUMAN_NOTE_FILE,
+                )
+                if p.exists() and p.read_text().strip()
+            ]
+            subplans = sorted((self.root / SUBPLANS_DIR).glob("phase*.md"))
+            if not movable and not subplans:
+                return None
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            dest = self.root / ARCHIVE_DIR / stamp
+            # Two goals retired inside the same second must not land in the
+            # same directory — shutil.move would overwrite the first one.
+            suffix = 2
+            while dest.exists():
+                dest = self.root / ARCHIVE_DIR / f"{stamp}-{suffix}"
+                suffix += 1
+            (dest / "subplans").mkdir(parents=True, exist_ok=True)
+
+            for path in movable:
+                shutil.move(str(path), str(dest / path.name))
+            for path in subplans:
+                shutil.move(str(path), str(dest / "subplans" / path.name))
+
+        # Recreate the files the store expects to exist, then reset the
+        # pointers that only make sense relative to a plan.
+        self.initialise()
+        self.update_session(
+            active_phase=1,
+            status="idle",
+            retry_counts={},
+        )
+        return dest
 
     def read_active_subplan(self, session: dict) -> str:
         """

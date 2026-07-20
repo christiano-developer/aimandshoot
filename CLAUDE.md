@@ -164,7 +164,8 @@ project-root/
 │   ├── current_task.md      # Active task definition (Opus writes)
 │   ├── completed.md         # Append-only log of completed turns
 │   ├── human_note.md        # Human steering note (injected into next prompt)
-│   └── subplans/phaseN.md   # Per-phase task lists with checkbox states
+│   ├── subplans/phaseN.md   # Per-phase task lists with checkbox states
+│   └── archive/<stamp>/     # Plans retired by a new goal (archive_plans())
 ├── outcomes/
 │   ├── turn_NNNN.md         # Per-turn outcome records
 │   └── snapshots/turn_NNNN/ # Pre-edit file backups for rollback
@@ -255,6 +256,10 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   to the architect. `active_phase` is likewise re-derived from checkbox ground truth every turn
   (`_sync_active_phase`), never taken from what the model reports. Both guards exist because a
   live run overwrote phase 1's task list with phase 3's and reported a phase complete that wasn't.
+- **The turn counter is monotonic for the life of a project.** `outcomes/turn_NNNN.md` and
+  `snapshots/turn_NNNN/` are keyed by it, so resetting it (e.g. when a new goal retires the
+  old plan) would overwrite existing records and leave rollback restoring files from two
+  different plans. `archive_plans()` retires the *plan*; the ledger stays append-only.
 - **Auth failures are terminal, not retryable.** 401/403 raise `AuthError`; the run stops with a
   provider-specific hint instead of spending retries and an architect escalation on a credential
   the model cannot fix. The TUI never tears itself down on exit — an unexplained disappearance

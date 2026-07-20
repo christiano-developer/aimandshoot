@@ -370,3 +370,69 @@ class TestFinaliseTurnDevLogs:
         orch.store.update_session(active_phase=1)
         orch._finalise_turn(5, "extra", self._parsed(), tests_passed=None)
         assert not (tmp_path / "AGENTS.md").exists()
+
+
+class TestArchivePlans:
+    """A new goal in an existing project retires the old plan. Overwriting it
+    in place left orphan subplans that the engine later picked up as work."""
+
+    def _seeded(self, tmp_path):
+        store = PlanStore(tmp_path)
+        store.initialise()
+        store.write_master_plan("# Old goal")
+        for phase in (1, 2, 3):
+            store.write_subplan(phase, f"# Phase {phase}\n\n- [ ] old {phase}\n")
+        store.write_current_task("old task")
+        store.append_completed("Turn 1: did a thing")
+        store.update_session(turn=9, active_phase=3, retry_counts={"t": {"count": 2}})
+        return store
+
+    def test_plan_files_move_into_the_archive(self, tmp_path):
+        store = self._seeded(tmp_path)
+        dest = store.archive_plans()
+        moved = {p.name for p in dest.rglob("*") if p.is_file()}
+        assert {"master_plan.md", "current_task.md", "completed.md"} <= moved
+        assert {"phase1.md", "phase2.md", "phase3.md"} <= moved
+
+    def test_no_orphan_subplans_remain(self, tmp_path):
+        store = self._seeded(tmp_path)
+        store.archive_plans()
+        assert store.list_subplans() == []
+        assert store.read_master_plan().strip() == ""
+        assert store.read_current_task().strip() == ""
+
+    def test_turn_counter_and_cost_survive(self, tmp_path):
+        """outcomes/ and snapshots/ are keyed by turn — restarting the counter
+        would overwrite the previous plan's records and corrupt rollback."""
+        store = self._seeded(tmp_path)
+        store.archive_plans()
+        assert store.read_session()["turn"] == 9
+
+    def test_phase_pointer_and_retries_reset(self, tmp_path):
+        store = self._seeded(tmp_path)
+        store.archive_plans()
+        session = store.read_session()
+        assert session["active_phase"] == 1
+        assert session["retry_counts"] == {}
+
+    def test_returns_none_when_there_is_no_plan(self, tmp_path):
+        store = PlanStore(tmp_path)
+        store.initialise()
+        assert store.archive_plans() is None
+
+    def test_two_archives_do_not_collide(self, tmp_path):
+        store = self._seeded(tmp_path)
+        first = store.archive_plans()
+        store.write_master_plan("# Second goal")
+        store.write_subplan(1, "# Phase 1\n\n- [ ] new\n")
+        second = store.archive_plans()
+        assert first != second
+        assert first.exists() and second.exists()
+
+    def test_store_is_usable_immediately_after(self, tmp_path):
+        store = self._seeded(tmp_path)
+        store.archive_plans()
+        store.write_master_plan("# New goal")
+        store.write_subplan(1, "# Phase 1\n\n- [ ] fresh\n")
+        assert store.list_subplans() == [1]
+        assert "New goal" in store.read_master_plan()

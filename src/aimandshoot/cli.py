@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -319,10 +320,10 @@ def _prompt_models(provider: str) -> tuple[str, str] | None:
     return architect, builder
 
 
-def _persist_models(root: Path, architect: str, builder: str) -> None:
+def _persist_config(root: Path, **values) -> None:
     """
-    Write architect_model/builder_model into <root>/config.yaml, replacing the
-    keys line-by-line so an existing hand-edited config keeps its comments.
+    Write settings into <root>/config.yaml, replacing keys line-by-line so an
+    existing hand-edited config keeps its comments and ordering.
     """
     config_path = root / "config.yaml"
     lines = config_path.read_text().splitlines() if config_path.exists() else []
@@ -331,7 +332,7 @@ def _persist_models(root: Path, architect: str, builder: str) -> None:
             "# aimandshoot project config — created by the setup wizard.",
             "# All other settings fall back to the bundled defaults (see README).",
         ]
-    for key, value in (("architect_model", architect), ("builder_model", builder)):
+    for key, value in values.items():
         for i, line in enumerate(lines):
             if line.strip().startswith(f"{key}:"):
                 lines[i] = f"{key}: {value}"
@@ -339,6 +340,88 @@ def _persist_models(root: Path, architect: str, builder: str) -> None:
         else:
             lines.append(f"{key}: {value}")
     config_path.write_text("\n".join(lines) + "\n")
+
+
+def _persist_models(root: Path, architect: str, builder: str) -> None:
+    _persist_config(root, architect_model=architect, builder_model=builder)
+
+
+def detect_project_state(root: Path) -> str:
+    """
+    Classify a directory so the wizard doesn't ask the user to.
+
+      "session" — an aimandshoot project with a plan already in it
+      "code"    — someone else's project; no plan store yet
+      "empty"   — nothing to work with
+
+    The old wizard opened with a New/Existing/Resume menu, which asked the
+    human to describe a directory the filesystem already describes — and got
+    it wrong destructively when they picked "Existing" on a live session.
+    """
+    store = PlanStore(root)
+    if store.is_initialised() and store.read_master_plan().strip():
+        return "session"
+    if not root.exists():
+        return "empty"
+    for item in root.iterdir():
+        # Dotfiles and our own scaffolding don't make a project.
+        if item.name.startswith(".") or item.name in ("plans", "outcomes"):
+            continue
+        return "code"
+    return "empty"
+
+
+def _describe_session(root: Path) -> str:
+    """The session card: what is here, how far it got, what it cost."""
+    from .state.audit import get_session_cost
+
+    store = PlanStore(root)
+    session = store.read_session()
+    goal = "unknown goal"
+    for line in store.read_master_plan().splitlines():
+        cleaned = line.lstrip("#").strip()
+        if cleaned:
+            goal = cleaned.removeprefix("Master Plan:").strip() or cleaned
+            break
+
+    phases = store.list_subplans()
+    done = total = 0
+    for phase in phases:
+        boxes = re.findall(
+            r"^\s*-\s+\[([x> ])\]", store.read_subplan(phase), re.MULTILINE
+        )
+        total += len(boxes)
+        done += sum(1 for b in boxes if b == "x")
+
+    cost = get_session_cost(store).total_cost
+    lines = [
+        f'  Found an aimandshoot session here: "{goal}"',
+        f"  turn {session.get('turn', 0)}  ·  ${cost:.2f} spent  ·  "
+        f"status {session.get('status', 'unknown')}",
+    ]
+    if total:
+        lines.append(
+            f"  phase {session.get('active_phase') or 1} of {len(phases)}  ·  "
+            f"{done}/{total} tasks done"
+        )
+    return "\n".join(lines)
+
+
+def _print_plan_overview(root: Path) -> None:
+    store = PlanStore(root)
+    print("\n  " + "─" * 42)
+    print(store.read_master_plan().strip() or "  (no master plan)")
+    for phase in store.list_subplans():
+        print()
+        print(store.read_subplan(phase).strip())
+    print("  " + "─" * 42 + "\n")
+
+
+def _validate_goal(text: str):
+    """A goal goes straight to the architect — one stray keystroke shouldn't."""
+    if len(text.strip()) < 5:
+        return "Describe the goal in a few words (at least 5 characters)."
+    return True
 
 
 def _ensure_gitignored(root: Path) -> None:
@@ -662,224 +745,169 @@ def cmd_wizard(root: Path) -> None:
         print()
         print("  " + "─" * 42 + "\n")
 
-    # ── Top-level choice ────────────────────────────────────────────────
-    mode = questionary.select(
-        "",
-        choices=["New project", "Existing project", "Resume session"],
+    # ── Where are we? ───────────────────────────────────────────────────
+    state = detect_project_state(root)
+
+    if state == "session":
+        action = _prompt_session_action(root)
+        while action == "plan":
+            _print_plan_overview(root)
+            action = _prompt_session_action(root)
+        if action is None:
+            return
+        if action == "resume":
+            _wizard_resume(root)
+            return
+        # New goal: retire the old plan rather than writing over it. Leaving
+        # it in place orphaned subplans from the abandoned plan, which the
+        # engine later walked into as if they were real work.
+        dest = PlanStore(root).archive_plans()
+        if dest:
+            print(f"\n  ✔ Previous plan archived to {dest.relative_to(root)}")
+        state = "code"
+
+    _wizard_new_goal(root, has_code=state == "code")
+
+
+def _prompt_session_action(root: Path):
+    """Show what is already here, then ask only what can't be detected."""
+    print(_describe_session(root))
+    print()
+    choice = questionary.select(
+        "  What now?",
+        choices=[
+            "Resume where it left off",
+            "New goal in this project  (keeps your code, archives the current plan)",
+            "Show me the plan first",
+        ],
         use_indicator=True,
     ).ask()
+    if choice is None:
+        return None
+    if choice.startswith("Resume"):
+        return "resume"
+    if choice.startswith("New goal"):
+        return "new_goal"
+    return "plan"
 
-    if mode is None:
-        return  # Ctrl-C
 
-    print()
+def _wizard_resume(root: Path) -> None:
+    print("\n  Resuming...\n")
+    # Settings come from config.yaml, where the wizard persisted them — they
+    # used to be collected per-run and dropped, so every resume silently
+    # reverted to manual approval and the default budget.
+    _run_with_tui(Orchestrator(load_config(root, {})))
 
-    # ════════════════════════════════════════════════════════════════════
-    # RESUME
-    # ════════════════════════════════════════════════════════════════════
-    if mode == "Resume session":
-        store = PlanStore(root)
-        if not store.is_initialised():
-            print("  No session found in this directory.")
-            return
-        session = store.read_session()
-        from .state.audit import get_session_cost
 
-        sc = get_session_cost(store)
-        goal_line = (
-            (store.read_master_plan().splitlines() or ["unknown goal"])[0]
-            .lstrip("#")
-            .strip()
-        )
-        turn = session.get("turn", 0)
-        status = session.get("status", "unknown")
-        cost = sc.total_cost
-        print(f'  Found session: "{goal_line}"')
-        print(f"  Turn {turn}  |  ${cost:.2f}  |  {status}\n")
-        go = questionary.confirm("  Resume?", default=True).ask()
-        if not go:
-            return
-        print("\n  Resuming...\n")
-        config = load_config(root, {})
-        orch = Orchestrator(config)
-        _run_with_tui(orch)
-        return
+def _wizard_new_goal(root: Path, has_code: bool) -> None:
+    """Collect a goal for a fresh plan, then hand off to the architect."""
+    context = ""
+    protected: list = []
+    stack = ""
 
-    # ════════════════════════════════════════════════════════════════════
-    # SHARED: goal + budget + approval
-    # ════════════════════════════════════════════════════════════════════
-    goal = questionary.text("What is your goal?").ask()
-    if not goal:
-        return
-
-    # ── NEW PROJECT ─────────────────────────────────────────────────────
-    if mode == "New project":
-        stack = questionary.text(
-            "Tech stack? (blank — architect decides)",
-            default="",
-        ).ask()
-        if stack is None:
-            return
-
-        budget_str = questionary.text("Budget limit USD?", default="10.00").ask()
-        if budget_str is None:
-            return
-        try:
-            budget = float(budget_str)
-        except ValueError:
-            budget = 10.0
-
-        approval = questionary.select(
-            "Approval mode?",
-            choices=["Manual (review every turn)", "Auto (approve if tests pass)"],
-            use_indicator=True,
-        ).ask()
-        if approval is None:
-            return
-        approval_mode = "manual" if approval.startswith("Manual") else "auto"
-
-        # Summary
-        print("\n  " + "─" * 42)
-        print(f"  Goal:      {goal}")
-        print(f"  Stack:     {stack or 'architect will decide'}")
-        print(f"  Budget:    ${budget:.2f}")
-        print(f"  Approval:  {approval_mode}")
-        print("  " + "─" * 42 + "\n")
-
-        go = questionary.confirm("Confirm and start?", default=True).ask()
-        if not go:
-            return
-
-        print("\n  Calling the architect...\n")
-        config = load_config(
-            root,
-            {
-                "budget_limit": budget,
-                "approval_mode": approval_mode,
-            },
-        )
-        orch = Orchestrator(config)
-
-        is_empty = True
-        if root.exists():
-            for item in root.iterdir():
-                if not item.name.startswith("."):
-                    is_empty = False
-                    break
-
-        context = ""
-        if not is_empty:
-            context = Orchestrator.scan_existing_project(root)
-
-        orch.init_project(goal=goal, stack=stack, context=context)
-        _run_with_tui(orch)
-        return
-
-    # ── EXISTING PROJECT ────────────────────────────────────────────────
-    if mode == "Existing project":
+    if has_code:
         respect_gi = questionary.confirm(
-            "Respect .gitignore during scan?", default=True
+            "  Respect .gitignore during scan?", default=True
         ).ask()
         if respect_gi is None:
             return
 
         protected_str = questionary.text(
-            "Files or directories the agent should NEVER read or write? "
+            "  Files or directories the agent should NEVER read or write? "
             "(comma-separated, blank to skip)",
             default="",
         ).ask()
         if protected_str is None:
             return
-        protected = (
-            [p.strip() for p in protected_str.split(",") if p.strip()]
-            if protected_str.strip()
-            else []
-        )
+        protected = [p.strip() for p in protected_str.split(",") if p.strip()]
 
-        # Scan
         print("\n  Scanning...")
         context = Orchestrator.scan_existing_project(root, respect_gi, protected)
-
-        # Count files scanned (rough)
         file_count = sum(
             1
             for line in context.splitlines()
-            if line.strip() and not line.startswith("#") and not line.startswith("##")
+            if line.strip() and not line.startswith("#")
         )
-        stack_detected = ""
-        for dep in (
-            "pyproject.toml",
-            "package.json",
-            "go.mod",
-            "Cargo.toml",
-            "Gemfile",
-        ):
-            if dep in context:
-                stack_map = {
-                    "pyproject.toml": "Python",
-                    "package.json": "Node",
-                    "go.mod": "Go",
-                    "Cargo.toml": "Rust",
-                    "Gemfile": "Ruby",
-                }
-                stack_detected = stack_map.get(dep, "")
-                break
-
+        stack = _detect_stack(context)
         print(f"  ✔ Scanned ~{file_count} entries")
+        if stack:
+            print(f"  ✔ Detected {stack}")
         if protected:
             print(f"  ✔ Protected: {', '.join(protected)}")
         print("  ✔ .env and secret files always excluded\n")
 
-        budget_str = questionary.text("Budget limit USD?", default="10.00").ask()
-        if budget_str is None:
-            return
-        try:
-            budget = float(budget_str)
-        except ValueError:
-            budget = 10.0
+    # The goal is asked AFTER the scan so the detected stack is on screen
+    # while the user decides what to ask for.
+    goal = questionary.text(
+        "  What should it build or change?", validate=_validate_goal
+    ).ask()
+    if not goal:
+        return
 
-        approval = questionary.select(
-            "Approval mode?",
-            choices=["Manual (review every turn)", "Auto (approve if tests pass)"],
-            use_indicator=True,
+    if not has_code:
+        stack = questionary.text(
+            "  Tech stack? (blank — architect decides)", default=""
         ).ask()
-        if approval is None:
-            return
-        approval_mode = "manual" if approval.startswith("Manual") else "auto"
-
-        # Summary
-        print("\n  " + "─" * 42)
-        print(f"  Goal:      {goal}")
-        print(f"  Stack:     {stack_detected or 'architect will detect'}")
-        print(
-            f"  Scanned:   ~{file_count} entries (gitignore {'respected' if respect_gi else 'ignored'})"
-        )
-        if protected:
-            print(f"  Protected: {', '.join(protected)}")
-        print(f"  Budget:    ${budget:.2f}")
-        print(f"  Approval:  {approval_mode}")
-        print("  " + "─" * 42 + "\n")
-
-        go = questionary.confirm("Confirm and start?", default=True).ask()
-        if not go:
+        if stack is None:
             return
 
-        print("\n  Calling the architect...\n")
-        config = load_config(
-            root,
-            {
-                "budget_limit": budget,
-                "approval_mode": approval_mode,
-            },
-        )
-        orch = Orchestrator(config)
-        orch.init_project(
-            goal=goal,
-            context=context,
-            protected=protected,
-            stack=stack_detected,
-        )
-        _run_with_tui(orch)
+    budget_str = questionary.text("  Budget limit USD?", default="10.00").ask()
+    if budget_str is None:
+        return
+    try:
+        budget = float(budget_str)
+    except ValueError:
+        budget = 10.0
+
+    approval = questionary.select(
+        "  Approval mode?",
+        choices=["Manual (review every turn)", "Auto (approve if tests pass)"],
+        use_indicator=True,
+    ).ask()
+    if approval is None:
+        return
+    approval_mode = "manual" if approval.startswith("Manual") else "auto"
+
+    print("\n  " + "─" * 42)
+    print(f"  Goal:      {goal}")
+    print(f"  Stack:     {stack or 'architect will decide'}")
+    if has_code and protected:
+        print(f"  Protected: {', '.join(protected)}")
+    print(f"  Budget:    ${budget:.2f}")
+    print(f"  Approval:  {approval_mode}")
+    print("  " + "─" * 42 + "\n")
+
+    if not questionary.confirm("  Confirm and start?", default=True).ask():
+        return
+
+    # Persist so a later resume runs the same session, not the defaults.
+    _persist_config(root, budget_limit=budget, approval_mode=approval_mode)
+
+    print("\n  Calling the architect...\n")
+    config = load_config(
+        root, {"budget_limit": budget, "approval_mode": approval_mode}
+    )
+    orch = Orchestrator(config)
+    orch.init_project(
+        goal=goal, stack=stack, context=context, protected=protected
+    )
+    _run_with_tui(orch)
+
+
+_STACK_MARKERS = {
+    "pyproject.toml": "Python",
+    "package.json": "Node",
+    "go.mod": "Go",
+    "Cargo.toml": "Rust",
+    "Gemfile": "Ruby",
+}
+
+
+def _detect_stack(context: str) -> str:
+    for marker, name in _STACK_MARKERS.items():
+        if marker in context:
+            return f"{name} ({marker})"
+    return ""
 
 
 def _run_with_tui(orch: "Orchestrator") -> None:

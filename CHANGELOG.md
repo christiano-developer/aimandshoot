@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The wizard detects what's in the directory instead of asking.** The old
+  New project / Existing project / Resume session menu asked the user to classify a
+  directory the filesystem already describes — and picking "Existing project" on a live
+  session re-ran the architect over it. aimandshoot now opens on the detected state:
+  a project with a plan shows a session card (goal, turn, cost, tasks done) and defaults
+  to resuming, with "new goal" and "show me the plan" as the other options; a codebase
+  with no plan store is scanned *before* the goal is asked, so the detected stack is on
+  screen while you decide; an empty directory keeps the new-project flow. The stack
+  question is skipped entirely when a manifest identifies it.
+- **A new goal in an existing project archives the old plan instead of overwriting it.**
+  `PlanStore.archive_plans()` moves the master plan, current task, completed log and every
+  subplan into `plans/archive/<UTC-stamp>/` and resets the phase pointer and retry counts.
+  Re-initialising used to write only the phases the new plan happened to contain, leaving
+  orphan subplans from the abandoned plan on disk — which the engine then walked into and
+  handed to the builder as real work. The turn counter and cost are deliberately preserved:
+  `outcomes/turn_NNNN.md` and `snapshots/turn_NNNN/` are keyed by turn, so restarting the
+  count would overwrite the previous plan's records and leave rollback restoring a mix.
+
+### Fixed
+- The wizard's budget and approval-mode answers are now persisted to `config.yaml`. They
+  were collected per-run and dropped, so resuming a session silently reverted to manual
+  approval and the default $10 budget.
+- A goal shorter than five characters is rejected instead of being sent to the architect.
+
 ### Fixed
 - **The phase pointer never advanced, and subplan updates overwrote the wrong phase.**
   `active_phase` only moved on turns where the model omitted `<next_task>` — live models

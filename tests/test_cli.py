@@ -10,11 +10,17 @@ from pathlib import Path
 
 import pytest
 
+from aimandshoot.state.plan_store import PlanStore
 from aimandshoot.cli import (
     _ensure_gitignored,
     _load_credentials,
     _persist_models,
     _prompt_models,
+    detect_project_state,
+    _describe_session,
+    _validate_goal,
+    _persist_config,
+    load_config,
 )
 from aimandshoot.providers.router import GEMINI_3_1_PRO, GEMINI_3_5_FLASH, OPUS, SONNET
 
@@ -147,3 +153,85 @@ class TestPromptModels:
         select = mocker.patch("aimandshoot.cli.questionary.select")
         select.return_value.ask.return_value = None
         assert _prompt_models("anthropic") is None
+
+
+# ---------------------------------------------------------------------------
+# Project-state detection — the wizard must not ask what disk already knows
+# ---------------------------------------------------------------------------
+
+
+class TestDetectProjectState:
+    def test_empty_directory(self, tmp_path):
+        assert detect_project_state(tmp_path) == "empty"
+
+    def test_dotfiles_alone_are_still_empty(self, tmp_path):
+        (tmp_path / ".gitignore").write_text("x\n")
+        (tmp_path / ".env.aas").write_text("PROVIDER=mock\n")
+        assert detect_project_state(tmp_path) == "empty"
+
+    def test_source_files_mean_code(self, tmp_path):
+        (tmp_path / "main.py").write_text("print(1)\n")
+        assert detect_project_state(tmp_path) == "code"
+
+    def test_initialised_with_a_plan_is_a_session(self, tmp_path):
+        store = PlanStore(tmp_path)
+        store.initialise()
+        store.write_master_plan("# Build a todo app")
+        assert detect_project_state(tmp_path) == "session"
+
+    def test_initialised_without_a_plan_is_not_a_session(self, tmp_path):
+        """`init` creates the directories before the architect answers — a
+        half-initialised project must not offer to resume nothing."""
+        PlanStore(tmp_path).initialise()
+        (tmp_path / "main.py").write_text("print(1)\n")
+        assert detect_project_state(tmp_path) == "code"
+
+
+class TestSessionCard:
+    def test_reports_goal_progress_and_turn(self, tmp_path):
+        store = PlanStore(tmp_path)
+        store.initialise()
+        store.write_master_plan("# Master Plan: Todo Application\n\nbody")
+        store.write_subplan(1, "# P1\n\n- [x] a\n- [x] b\n")
+        store.write_subplan(2, "# P2\n\n- [ ] c\n")
+        store.update_session(turn=7, active_phase=2, status="idle")
+
+        card = _describe_session(tmp_path)
+        assert "Todo Application" in card
+        assert "turn 7" in card
+        assert "2/3 tasks done" in card
+        assert "phase 2 of 2" in card
+
+    def test_unset_phase_pointer_renders_as_one(self, tmp_path):
+        store = PlanStore(tmp_path)
+        store.initialise()
+        store.write_master_plan("# Goal")
+        store.write_subplan(1, "# P1\n\n- [ ] a\n")
+        store.update_session(active_phase=None)
+        assert "phase 1 of 1" in _describe_session(tmp_path)
+
+
+class TestGoalValidation:
+    def test_single_character_goal_rejected(self):
+        assert _validate_goal("k") is not True
+
+    def test_blank_goal_rejected(self):
+        assert _validate_goal("   ") is not True
+
+    def test_real_goal_accepted(self):
+        assert _validate_goal("add a settings page") is True
+
+
+class TestPersistConfig:
+    def test_round_trips_budget_and_approval(self, tmp_path):
+        _persist_config(tmp_path, budget_limit=3.0, approval_mode="auto")
+        cfg = load_config(tmp_path, {})
+        assert cfg.budget_limit == 3.0
+        assert cfg.approval_mode == "auto"
+
+    def test_does_not_clobber_other_keys(self, tmp_path):
+        _persist_config(tmp_path, architect_model="m1", builder_model="m2")
+        _persist_config(tmp_path, approval_mode="auto")
+        text = (tmp_path / "config.yaml").read_text()
+        assert "architect_model: m1" in text
+        assert "approval_mode: auto" in text
