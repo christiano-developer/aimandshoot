@@ -556,3 +556,80 @@ def test_config_command_without_config_reports_error():
             assert len(log.lines) > 0
 
     run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Visual style — flat, terminal-native
+# ---------------------------------------------------------------------------
+
+
+def test_no_opaque_background_fills():
+    """The terminal's own background must show through: the only background
+    declaration allowed is `transparent`, plus the modal pager which has to
+    occlude what is under it."""
+    import re
+
+    css = AimandshootApp.CSS
+    values = [
+        v.strip() for v in re.findall(r"background:\s*([^;]+);", css)
+    ]
+    assert values, "expected explicit background declarations"
+    allowed = {"transparent", "$background"}
+    assert set(values) <= allowed, f"opaque fills found: {set(values) - allowed}"
+
+
+def test_borders_are_square():
+    import re
+
+    styles = set(re.findall(r"border:\s*(\w+)", AimandshootApp.CSS))
+    assert styles, "expected explicit border declarations"
+    assert styles <= {"solid", "none"}, f"non-square borders: {styles}"
+
+
+# ---------------------------------------------------------------------------
+# Session end state — the run's reason must survive the run
+# ---------------------------------------------------------------------------
+
+
+def test_session_ended_keeps_app_alive_and_shows_reason():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._apply_ended("Run stopped — Authentication failed (401)")
+            await pilot.pause()
+            assert app._ended is True
+            assert app.is_running  # did NOT exit
+            log = app.query_one("#transcript", RichLog)
+            text = "\n".join(
+                seg.text for line in log.lines for seg in line._segments
+            )
+            assert "Authentication failed" in text
+            assert "Press q to exit" in text
+
+    run(inner())
+
+
+def test_q_exits_once_ended():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._apply_ended("Session ended")
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            assert not app.is_running
+
+    run(inner())
+
+
+def test_q_does_nothing_while_running():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            await pilot.press("q")
+            await pilot.pause()
+            assert app.is_running
+            # 'q' is an ordinary character until the run ends.
+            assert app.query_one("#prompt-input").value == "q"
+
+    run(inner())

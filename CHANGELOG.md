@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The phase pointer never advanced, and subplan updates overwrote the wrong phase.**
+  `active_phase` only moved on turns where the model omitted `<next_task>` — live models
+  supply it every turn, so the pointer stayed on phase 1 for whole sessions while each
+  `<subplan_update>` was written to `plans/subplans/phase1.md`. A run reporting Phase 3
+  progress therefore replaced Phase 1's task list with Phase 3's, destroying it and
+  emitting a false "Phase 1 complete" milestone. Now: the pointer is re-derived from
+  checkbox ground truth after every finalised turn; an update whose heading names a phase
+  goes to *that* phase; and an update is only applied when it changes checkbox **states** —
+  changing the task list itself is replanning, which belongs to the architect.
+- **Authentication failures no longer burn the retry budget or vanish.** 401/403 raise a
+  distinct `AuthError` that stops the run immediately with a provider-specific hint; a
+  rejected credential previously consumed three task retries plus an architect escalation
+  (each failing the same way) before quitting. Router failures are now logged at ERROR —
+  a live 401 left no trace in the log file at all.
+- **The TUI no longer exits the instant the run loop returns.** It stays up in an ended
+  state showing why the session stopped, and quits on `q`. The old teardown destroyed the
+  transcript at the moment it mattered most: a run that stopped on an API error flashed the
+  reason and disappeared.
+- **A turn that changes no files is no longer auto-approved.** Auto mode only checked
+  `tests_passed is not False`, which is `None` when the project has no test command — so a
+  turn that wrote nothing and declared the phase finished ticked a checkbox and moved on.
+  It is now recorded as a failed attempt and retried; manual mode still defers to the human
+  but calls the no-op out.
+
+### Changed
+- TUI visual style is flat and terminal-native: no background fills anywhere (the
+  terminal's own background and theme show through) and square borders instead of rounded
+  ones. The modal pager is full-bleed rather than a dimmed floating card — it is the one
+  surface that must occlude what is under it.
+- Transcript lines keep their severity colour instead of rendering uniformly dim, so
+  errors and warnings are distinguishable from routine progress.
+
 ### Changed
 - **Builder turns now edit files through a native tool-use loop.** The model calls
   `read_file` / `list_files` / `write_file` / `str_replace` / `run_bash` as provider-native

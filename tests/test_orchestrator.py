@@ -181,6 +181,14 @@ class TestApplyFileChanges:
 # Builder tool loop
 # ======================================================================
 
+_NO_OP_XML = (
+    "<task_result>Verified everything already works.</task_result>"
+    "<plan_diff></plan_diff>"
+    "<outcome_summary><what_was_done>confirmed phase complete</what_was_done>"
+    "</outcome_summary>"
+)
+
+
 _FINAL_XML = (
     "<task_result>done</task_result>"
     "<plan_diff><subplan_update>- [x] t\n- [ ] u</subplan_update>"
@@ -375,3 +383,253 @@ class TestPhaseTitleParsing:
             "# Master", {1: "# Phase 1: X\n\n1. **Create index.html**\n2. do more\n"}
         )
         assert phases[0]["tasks"] == []
+
+
+# ======================================================================
+# Phase pointer + subplan routing (run-5 corruption)
+# ======================================================================
+
+
+def _parsed(subplan_update=None, next_task=None, what="did work"):
+    return SimpleNamespace(
+        plan_diff=SimpleNamespace(
+            subplan_update=subplan_update,
+            master_plan_changed=False,
+            master_plan_update=None,
+            next_task=next_task,
+            raw="",
+        ),
+        outcome_summary=SimpleNamespace(
+            what_was_done=what,
+            files_changed=[],
+            decisions_locked=None,
+            flag="",
+        ),
+        has_flag=False,
+    )
+
+
+class TestSubplanRouting:
+    """Run 5 wrote a Phase 3 checkbox list into phase1.md, destroying Phase 1's
+    tasks, because subplan updates always went to `active_phase`."""
+
+    def test_update_naming_another_phase_goes_to_that_phase(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] one\n")
+        orch.store.write_subplan(3, "# Phase 3\n\n- [ ] three\n")
+        orch.store.update_session(active_phase=1)
+
+        update = "# Phase 3: Filters\n\n- [x] three\n"
+        orch._finalise_turn(1, "t", _parsed(subplan_update=update, next_task="go on"))
+
+        assert "one" in orch.store.read_subplan(1)  # phase 1 survived
+        assert "- [x] three" in orch.store.read_subplan(3)
+
+    def test_unlabelled_update_goes_to_active_phase(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(2, "# Phase 2\n\n- [ ] two\n")
+        orch.store.update_session(active_phase=2)
+
+        orch._finalise_turn(
+            1, "t", _parsed(subplan_update="- [x] two\n", next_task="go on")
+        )
+        assert "- [x] two" in orch.store.read_subplan(2)
+
+    def test_update_naming_unknown_phase_is_dropped(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] one\n- [ ] two\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1,
+            "t",
+            _parsed(subplan_update="# Phase 9\n\n- [x] ghost\n", next_task="go on"),
+        )
+        text = orch.store.read_subplan(1)
+        assert "ghost" not in text
+        assert "- [x] one" in text  # fell back to the ordered-checkbox rule
+        assert "- [ ] two" in text
+
+
+class TestActivePhaseAdvances:
+    """`active_phase` used to move only when the model omitted <next_task>;
+    live models supply it every turn, so the pointer never advanced at all."""
+
+    def test_advances_when_phase_completes_despite_next_task(
+        self, orch: Orchestrator
+    ):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] last one\n")
+        orch.store.write_subplan(2, "# Phase 2\n\n- [ ] start here\n")
+        orch.store.update_session(active_phase=1)
+
+        # Model supplies next_task — the old code took the branch that never
+        # touched active_phase.
+        orch._finalise_turn(1, "t", _parsed(next_task="whatever comes next"))
+
+        assert orch.store.read_session()["active_phase"] == 2
+
+    def test_stays_put_while_phase_has_open_tasks(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] a\n- [ ] b\n")
+        orch.store.write_subplan(2, "# Phase 2\n\n- [ ] later\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(1, "t", _parsed(next_task="do b"))
+        assert orch.store.read_session()["active_phase"] == 1
+
+    def test_milestone_names_the_phase_that_completed(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1: Structure\n\n- [ ] last one\n")
+        orch.store.write_subplan(2, "# Phase 2\n\n- [ ] start here\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(1, "t", _parsed(next_task="next"))
+        agents = (orch.config.root / "AGENTS.md").read_text()
+        assert "Phase 1: Structure complete" in agents
+
+
+# ======================================================================
+# Failure handling: auth aborts, no-op turns
+# ======================================================================
+
+
+class _RaisingConvo:
+    """ModelConversation double whose first call raises `exc`."""
+
+    exc: Exception = RuntimeError("boom")
+
+    def __init__(self, model, config=None, api_key=None, **kwargs):
+        pass
+
+    def start(self, prompt_text, cached_blocks=None):
+        raise type(self).exc
+
+    def send_tool_results(self, results):  # pragma: no cover - never reached
+        raise type(self).exc
+
+
+class TestAuthErrorAborts:
+    """A 401 once burned three retries plus an architect escalation before
+    quitting with the reason off-screen."""
+
+    @pytest.fixture
+    def auth_orch(self, tmp_path: Path, monkeypatch) -> Orchestrator:
+        import aimandshoot.engine.orchestrator as orch_mod
+        from aimandshoot.providers.router import AuthError
+
+        cfg = OrchestratorConfig(root=tmp_path, api_key="k", dashboard_enabled=False)
+        orch = Orchestrator(cfg)
+        orch.store.initialise()
+        orch.store.write_master_plan("# Goal")
+        orch.store.write_subplan(1, "# P1\n\n- [ ] t\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_current_task("do t")
+        _RaisingConvo.exc = AuthError("Authentication failed (401): nope")
+        monkeypatch.setattr(orch_mod, "ModelConversation", _RaisingConvo)
+        return orch
+
+    def test_turn_stops_the_loop(self, auth_orch: Orchestrator):
+        assert auth_orch._execute_turn() is False
+
+    def test_no_retry_is_recorded(self, auth_orch: Orchestrator):
+        auth_orch._execute_turn()
+        assert auth_orch.store.read_session().get("retry_counts", {}) == {}
+
+    def test_session_marked_errored(self, auth_orch: Orchestrator):
+        auth_orch._execute_turn()
+        assert auth_orch.store.read_session()["status"] == "error"
+
+    def test_plain_router_error_still_retries(self, auth_orch: Orchestrator):
+        from aimandshoot.providers.router import RouterError
+
+        _RaisingConvo.exc = RouterError("500 upstream")
+        assert auth_orch._execute_turn() is True
+        assert auth_orch.store.read_session()["retry_counts"]
+
+
+class TestNoOpTurn:
+    """With no test command `tests_passed` is None, so auto-approve used to
+    rubber-stamp a turn that wrote nothing and claimed the phase was done."""
+
+    def _orch(self, tmp_path: Path, monkeypatch, mode: str) -> Orchestrator:
+        import aimandshoot.engine.orchestrator as orch_mod
+
+        cfg = OrchestratorConfig(
+            root=tmp_path, api_key="k", approval_mode=mode, dashboard_enabled=False
+        )
+        orch = Orchestrator(cfg)
+        orch.store.initialise()
+        orch.store.write_master_plan("# Goal")
+        orch.store.write_subplan(1, "# P1\n\n- [ ] t\n- [ ] u\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_current_task("do t")
+        _FakeConvo.script = [_resp(text=_NO_OP_XML)]
+        monkeypatch.setattr(orch_mod, "ModelConversation", _FakeConvo)
+        monkeypatch.setattr(
+            orch_mod,
+            "request_approval",
+            lambda summary, mode: SimpleNamespace(
+                decision=orch_mod.Decision.APPROVE,
+                reject_note=None,
+                edited_files=None,
+            ),
+        )
+        return orch
+
+    def test_auto_mode_retries_instead_of_advancing(self, tmp_path: Path, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch, "auto")
+        assert orch._execute_turn() is True
+        assert "- [ ] t" in orch.store.read_subplan(1)  # no checkbox ticked
+        assert orch.store.read_session()["retry_counts"]
+
+    def test_manual_mode_still_defers_to_the_human(self, tmp_path: Path, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch, "manual")
+        assert orch._execute_turn() is True
+        assert "- [x] t" in orch.store.read_subplan(1)  # human approved it
+
+
+class TestSubplanRewriteRejected:
+    """A builder reports progress; changing the task list is replanning and
+    belongs to the architect. Without this a stale list silently replaces a
+    different phase's tasks."""
+
+    def test_different_task_list_is_rejected(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] keep me\n- [ ] and me\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1,
+            "t",
+            _parsed(subplan_update="- [x] something else entirely\n", next_task="go"),
+        )
+        text = orch.store.read_subplan(1)
+        assert "something else entirely" not in text
+        assert "- [x] keep me" in text  # fell back to ticking the first box
+        assert "- [ ] and me" in text
+
+    def test_checkbox_only_change_is_accepted(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] alpha\n- [ ] beta\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1,
+            "t",
+            _parsed(
+                subplan_update="# Phase 1\n\n- [x] alpha\n- [x] beta\n", next_task="go"
+            ),
+        )
+        text = orch.store.read_subplan(1)
+        assert "- [x] alpha" in text and "- [x] beta" in text
+
+    def test_whitespace_reformatting_still_accepted(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] alpha  task\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1, "t", _parsed(subplan_update="- [x]   alpha task\n", next_task="go")
+        )
+        assert "- [x]   alpha task" in orch.store.read_subplan(1)

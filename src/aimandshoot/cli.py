@@ -165,28 +165,12 @@ def cmd_init(args, root: Path) -> None:
 
 def cmd_start(args, root: Path) -> None:
     """Start runs the orchestrator in a thread, TUI in the main thread."""
-    from .ui.tui import AimandshootApp
-
     overrides = {
         "sandbox": args.sandbox,
         "approval_mode": "auto" if args.auto else None,
     }
     config = load_config(root, overrides)
-    orch = Orchestrator(config)
-    app = AimandshootApp()
-    app.set_session_config(config)  # live config panel edits mutate this object
-
-    def run_orch():
-        try:
-            orch.run()
-        except Exception as e:
-            print(f"\nOrchestrator error: {e}", file=sys.stderr)
-        finally:
-            app.quit_app()
-
-    t = threading.Thread(target=run_orch, daemon=True)
-    t.start()
-    app.run()  # blocks until TUI exits
+    _run_with_tui(Orchestrator(config))
 
 
 def cmd_status(args, root: Path) -> None:
@@ -906,12 +890,16 @@ def _run_with_tui(orch: "Orchestrator") -> None:
     app.set_session_config(orch.config)  # live config panel edits mutate this
 
     def run_orch():
+        # The TUI is NOT torn down when the loop returns. Quitting on exit
+        # destroyed the transcript at the moment it mattered most: a run that
+        # stopped on an API error flashed the reason and vanished. The
+        # workspace stays up in its ended state until the user presses q.
         try:
             orch.run()
+            app.session_ended("Session ended")
         except Exception as e:
-            print(f"\nOrchestrator error: {e}", file=sys.stderr)
-        finally:
-            app.quit_app()
+            log.exception("orchestrator failed")
+            app.session_ended(f"Stopped: {e}")
 
     t = threading.Thread(target=run_orch, daemon=True)
     t.start()

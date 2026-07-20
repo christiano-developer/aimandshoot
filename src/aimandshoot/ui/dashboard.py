@@ -16,6 +16,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 
+# Severity tags a caller may lead with; anything else renders dim.
+_SEVERITY_RE = re.compile(r"\[(?:bold\s+)?(?:red|yellow|green)\]")
+
+
 @dataclass
 class DashboardState:
     turn: int = 0
@@ -103,12 +107,28 @@ class Dashboard:
 
     def print(self, message: str):
         plain = re.sub(r"\[/?[^\]]+\]", "", message).strip()
+        # Keep the caller's severity colour instead of dimming everything —
+        # an error that reads like routine chatter gets scrolled past.
+        m = _SEVERITY_RE.search(message)
+        style = m.group(0).strip("[]") if m else "dim"
         from .tui import get_app
 
         app = get_app()
         if app and plain:
-            app.transcript(f"  [dim]{plain}[/dim]")
+            app.transcript(f"  [{style}]{plain}[/{style}]")
         self.update_status(operation=plain[:60] if plain else "…")
+
+    def session_ended(self, message: str):
+        """Render the terminal state of the run and hand control to the user.
+
+        The TUI stays up afterwards so the reason is readable — the app used
+        to exit the instant the loop returned, taking the explanation with it.
+        """
+        from .tui import get_app
+
+        app = get_app()
+        if app:
+            app.session_ended(message)
 
     def print_rule(self, title: str = ""):
         pass

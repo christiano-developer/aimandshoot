@@ -249,6 +249,16 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
 - **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
   `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.
+- **The plan belongs to the engine, not the builder.** A builder's `<subplan_update>` may only
+  change checkbox *states* — if the task texts differ from the file on disk it is a rewrite and
+  is rejected (`_apply_subplan_update`), because rewriting a task list is replanning and belongs
+  to the architect. `active_phase` is likewise re-derived from checkbox ground truth every turn
+  (`_sync_active_phase`), never taken from what the model reports. Both guards exist because a
+  live run overwrote phase 1's task list with phase 3's and reported a phase complete that wasn't.
+- **Auth failures are terminal, not retryable.** 401/403 raise `AuthError`; the run stops with a
+  provider-specific hint instead of spending retries and an architect escalation on a credential
+  the model cannot fix. The TUI never tears itself down on exit — an unexplained disappearance
+  is the worst failure mode it has.
 
 ## Common Development Patterns
 

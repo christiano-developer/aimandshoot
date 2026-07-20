@@ -807,3 +807,80 @@ class TestProviderModels:
 
         assert OPUS not in PROVIDER_MODELS["google"]["all"]
         assert GEMINI_3_1_PRO not in PROVIDER_MODELS["anthropic"]["all"]
+
+
+# ======================================================================
+# Auth errors are their own class — a rejected credential is not a
+# transient failure and must not be retried or replanned around.
+# ======================================================================
+
+
+class TestAuthErrorClassification:
+    @staticmethod
+    def _status_error(code: int):
+        """An anthropic.APIStatusError-shaped double."""
+        import anthropic
+
+        err = anthropic.APIStatusError.__new__(anthropic.APIStatusError)
+        err.status_code = code
+        err.message = "nope"
+        return err
+
+    def _call(self, code: int):
+        from aimandshoot.providers.router import call_model
+
+        client = MagicMock()
+        client.messages.create.side_effect = self._status_error(code)
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model(
+                "p",
+                SONNET,
+                config=RouterConfig(max_retries=1),
+                api_key="k",
+                provider="anthropic",
+            )
+
+    def test_401_raises_auth_error(self):
+        from aimandshoot.providers.router import AuthError
+
+        with pytest.raises(AuthError):
+            self._call(401)
+
+    def test_403_raises_auth_error(self):
+        from aimandshoot.providers.router import AuthError
+
+        with pytest.raises(AuthError):
+            self._call(403)
+
+    def test_400_stays_a_plain_router_error(self):
+        from aimandshoot.providers.router import AuthError, RouterError
+
+        with pytest.raises(RouterError) as exc:
+            self._call(400)
+        assert not isinstance(exc.value, AuthError)
+
+    def test_auth_error_is_a_router_error(self):
+        """Callers that only catch RouterError must still stop the run."""
+        from aimandshoot.providers.router import AuthError, RouterError
+
+        assert issubclass(AuthError, RouterError)
+
+    def test_message_carries_a_provider_specific_hint(self):
+        from aimandshoot.providers.router import AuthError
+
+        with pytest.raises(AuthError) as exc:
+            self._call(401)
+        assert "ANTHROPIC_API_KEY" in str(exc.value)
+
+    def test_conversation_path_also_raises_auth_error(self):
+        from aimandshoot.providers.router import AuthError, ModelConversation
+
+        client = MagicMock()
+        client.messages.create.side_effect = self._status_error(401)
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            convo = ModelConversation(
+                SONNET, config=RouterConfig(max_retries=1),
+                provider="anthropic", api_key="k",
+            )
+            with pytest.raises(AuthError):
+                convo.start("prompt")

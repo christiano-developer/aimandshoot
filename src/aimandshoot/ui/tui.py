@@ -66,6 +66,11 @@ MENU_REJECT = (
     "  [bold red]✍ rejection note[/bold red] — Enter to send  ·  Escape to cancel"
 )
 
+MENU_ENDED = (
+    "  [bold]run finished[/bold]  ·  scroll the transcript with PgUp/PgDn"
+    "  ·  [bold cyan][q][/bold cyan] exit"
+)
+
 CONFIRM_REPLAN = (
     "  [bold yellow]⚠ Force architect replan?[/bold yellow] escalates the current task"
     " to the architect\n"
@@ -228,9 +233,17 @@ class PromptInput(Input):
 
 class AimandshootApp(App):
     CSS = """
+    /* No background fills anywhere — the terminal's own background (and the
+       user's theme) shows through. Borders are square: `round` corners read
+       as a widget toolkit, not a terminal tool. */
     Screen {
         layout: vertical;
         layers: base overlay;
+        background: transparent;
+    }
+
+    RichLog, Static, Input, OptionList, VerticalScroll {
+        background: transparent;
     }
 
     #workspace {
@@ -250,7 +263,7 @@ class AimandshootApp(App):
 
     #transcript {
         height: 1fr;
-        border: round #444444;
+        border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
     }
@@ -263,16 +276,16 @@ class AimandshootApp(App):
 
     #prompt-input {
         height: 3;
-        border: round #555555;
+        border: solid #555555;
     }
 
     #prompt-input:focus {
-        border: round #6a9955;
+        border: solid #6a9955;
     }
 
     #state-panel {
         height: 2fr;
-        border: round #444444;
+        border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
         overflow-y: auto;
@@ -280,7 +293,7 @@ class AimandshootApp(App):
 
     #config-panel {
         height: 11;
-        border: round #444444;
+        border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
     }
@@ -289,7 +302,7 @@ class AimandshootApp(App):
         display: none;
         height: 10;
         width: 60;
-        border: round #666666;
+        border: solid #666666;
         layer: overlay;
         offset-y: -5;
         dock: bottom;
@@ -297,14 +310,17 @@ class AimandshootApp(App):
 
     PagerScreen {
         align: center middle;
-        background: rgba(0, 0, 0, 0.6);
+        background: transparent;
     }
 
+    /* The pager takes the whole screen rather than floating as a dimmed
+       card: a modal is the one place that must occlude what is under it,
+       and full-bleed keeps it from needing a tinted backdrop to do so. */
     #pager-box {
-        width: 90%;
-        height: 90%;
-        background: $surface;
-        border: round #666666;
+        width: 100%;
+        height: 100%;
+        background: $background;
+        border: solid #666666;
     }
 
     #pager-title {
@@ -337,6 +353,7 @@ class AimandshootApp(App):
         self._session_config = None  # injected via set_session_config()
         self._busy_op: str = "starting"
         self._busy_since: float = time.monotonic()
+        self._ended = False  # run finished — transcript stays up until 'q'
         # UI modes: _mode ∈ {menu, confirm}; _input_mode ∈ {note, reject}.
         self._mode: str = "menu"
         self._confirm_kind: str = "replan"
@@ -486,6 +503,26 @@ class AimandshootApp(App):
         except Exception:
             pass
 
+    def session_ended(self, message: str = "Session ended") -> None:
+        """Put the workspace into its terminal state — the run is over, but
+        the transcript stays readable until the user chooses to leave."""
+        try:
+            self.call_from_thread(self._apply_ended, message)
+        except Exception:
+            # call_from_thread refuses same-thread calls; the app may also
+            # already be gone (user quit first). Neither can fail the run.
+            try:
+                self._apply_ended(message)
+            except Exception:
+                pass
+
+    def _apply_ended(self, message: str) -> None:
+        self._ended = True
+        self._waiting = False
+        self._append_transcript(f"\n  [bold]{escape(message)}[/bold]")
+        self._append_transcript("  [dim]Press q to exit.[/dim]")
+        self._refresh_menu()
+
     # ------------------------------------------------------------------
     # Menu bar as state indicator
     # ------------------------------------------------------------------
@@ -507,6 +544,8 @@ class AimandshootApp(App):
             )
         elif self._input_mode == "reject":
             bar.update(MENU_REJECT)
+        elif self._ended:
+            bar.update(MENU_ENDED)
         elif self._waiting:
             bar.update(MENU_WAITING)
         else:
@@ -603,6 +642,13 @@ class AimandshootApp(App):
                 return True
             if key in ("n", "escape"):
                 self._cancel_confirm()
+                return True
+            return False
+
+        if self._ended:
+            # The run is over: the only meaningful key is the way out.
+            if key == "q":
+                self.exit()
                 return True
             return False
 

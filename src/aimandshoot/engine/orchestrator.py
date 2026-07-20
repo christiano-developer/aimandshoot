@@ -47,6 +47,7 @@ from ..state.plan_store import PlanStore
 from ..providers.router import (
     OPUS,
     SONNET,
+    AuthError,
     ModelConversation,
     RouterConfig,
     RouterError,
@@ -78,6 +79,15 @@ from ..tools.str_replace import str_replace
 from ..tools.write_file import write_file
 
 log = get_logger(__name__)
+
+_TASK_LINE_RE = re.compile(r"^[ \t]*-\s+\[([x> ])\]\s*(.*)$", re.MULTILINE)
+
+
+def _checkbox_tasks(text: str) -> list:
+    """The task texts of a subplan, with checkbox state and spacing removed —
+    the identity of a task list, used to tell a progress report from a
+    rewrite."""
+    return [" ".join(m.group(2).split()) for m in _TASK_LINE_RE.finditer(text)]
 
 # ---------------------------------------------------------------------------
 # OrchestratorConfig
@@ -493,7 +503,15 @@ class Orchestrator:
                     self.config.budget_limit,
                     self.config.alert_threshold,
                 )
+        except AuthError as e:
+            # Retrying or replanning cannot fix a rejected credential — stop
+            # the run and say why, without spending the task's retry budget.
+            log.error("authentication failed on turn %d: %s", turn, e)
+            self._discard_unapproved_writes()
+            self._abort(f"Authentication failed — {e}")
+            return False
         except RouterError as e:
+            log.error("router error on turn %d: %s", turn, e)
             record_failure(self.store, task_name, f"Router error: {e}")
             self.dashboard.print(f"[red]Router error: {e}[/red]")
             self._discard_unapproved_writes()
@@ -549,6 +567,26 @@ class Orchestrator:
                 "Turn %d made no file changes — task_result head: %s",
                 turn,
                 parsed.task_result.raw[:200],
+            )
+            if self.config.approval_mode == "auto":
+                # Nobody is watching in auto mode, and with no test command
+                # `tests_passed` is None — so a turn that wrote nothing while
+                # claiming the phase was finished used to sail through the
+                # gate and tick a checkbox. Treat it as a failed attempt.
+                record_failure(
+                    self.store,
+                    task_name,
+                    "Reported completion but changed no files.",
+                )
+                self.dashboard.print(
+                    f"[yellow]No file changes this turn — not advancing the "
+                    f"plan (retry {retry_status.attempt}/"
+                    f"{self.config.max_retries}).[/yellow]"
+                )
+                return True
+            self.dashboard.print(
+                "[yellow]This turn changed no files — approving it will still "
+                "advance the plan.[/yellow]"
             )
 
         # Run tests
@@ -656,8 +694,13 @@ class Orchestrator:
                 config=router_cfg,
                 api_key=self.config.api_key,
             )
+        except AuthError as e:
+            log.error("authentication failed during escalation: %s", e)
+            self._abort(f"Authentication failed — {e}")
+            return False
         except RouterError as e:
-            self.dashboard.print(f"[red]Architect call failed: {e}[/red]")
+            log.error("architect call failed: %s", e)
+            self._abort(f"Architect call failed — {e}")
             return False
 
         turn = self.store.read_session().get("turn", 0)
@@ -997,7 +1040,10 @@ class Orchestrator:
         phase_was_complete = self._phase_tasks_complete(active_phase)
 
         if parsed.plan_diff.subplan_update:
-            self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
+            if not self._apply_subplan_update(
+                active_phase, parsed.plan_diff.subplan_update
+            ):
+                self._mark_first_open_task_done(active_phase)
         else:
             # No subplan update from the model — tasks run in order and the
             # human just approved this turn, so the first open box of the
@@ -1010,6 +1056,9 @@ class Orchestrator:
 
         if parsed.plan_diff.next_task:
             self.store.write_current_task(parsed.plan_diff.next_task)
+            # The model drives the task text, but never the phase pointer —
+            # advancing it is the engine's job (see _sync_active_phase).
+            self._sync_active_phase(active_phase)
         else:
             # The model naming no next task does NOT mean the project is
             # done — the subplan checkboxes are the source of truth.
@@ -1105,6 +1154,91 @@ class Orchestrator:
         except Exception:
             log.exception("failed to write target-project dev logs")
 
+    def _subplan_update_target(self, active_phase: int, text: str) -> Optional[int]:
+        """Which subplan file a model-supplied `<subplan_update>` belongs to.
+
+        A subplan update is a whole-file replacement, so writing it to the
+        wrong phase destroys that phase's task list. When the update's heading
+        names a phase, that name wins over `active_phase` — a model working on
+        Phase 3 while the pointer lags at Phase 1 must not clobber phase1.md.
+        Returns None when the named phase has no subplan file (drop it).
+        """
+        heading = ""
+        for line in text.splitlines():
+            if line.strip():
+                heading = line
+                break
+        m = re.search(r"phase\s*(\d+)", heading, re.IGNORECASE)
+        if not m:
+            return active_phase  # unlabelled — assume it's the active phase
+        named = int(m.group(1))
+        if named == active_phase:
+            return named
+        if named in self.store.list_subplans():
+            log.info(
+                "subplan_update names phase %d while active_phase is %d — "
+                "writing it to phase %d",
+                named, active_phase, named,
+            )
+            return named
+        log.warning(
+            "subplan_update names unknown phase %d (active_phase %d) — dropped",
+            named, active_phase,
+        )
+        return None
+
+    def _apply_subplan_update(self, active_phase: int, text: str) -> bool:
+        """Write a model-supplied `<subplan_update>`, if it is safe to.
+
+        A builder reports *progress*, so an update may only change checkbox
+        states — changing the task list itself is replanning, which belongs to
+        the architect. Enforcing that makes a whole class of corruption
+        impossible: run 5 replaced Phase 1's tasks with a Phase 3 list, and a
+        stale list re-sent under a different phase pointer does the same
+        damage more quietly. Returns False when the caller should fall back to
+        ticking the first open box.
+        """
+        target = self._subplan_update_target(active_phase, text)
+        if target is None:
+            self.dashboard.print(
+                "[yellow]Ignored a subplan update naming an unknown phase — "
+                "marked the active task done instead.[/yellow]"
+            )
+            return False
+
+        current_tasks = _checkbox_tasks(self.store.read_subplan(target))
+        new_tasks = _checkbox_tasks(text)
+        if not new_tasks or new_tasks != current_tasks:
+            log.warning(
+                "subplan_update for phase %d rewrites the task list "
+                "(%d tasks → %d) — rejected",
+                target, len(current_tasks), len(new_tasks),
+            )
+            self.dashboard.print(
+                f"[yellow]Subplan update for phase {target} changed the task "
+                f"list, not just its checkboxes — ignored.[/yellow]"
+            )
+            return False
+
+        self.store.write_subplan(target, text)
+        return True
+
+    def _sync_active_phase(self, active_phase: int) -> int:
+        """Point `active_phase` at the phase holding the next open task.
+
+        Checkboxes are the source of truth for progress, so the pointer is
+        derived from them rather than from anything the model reports. Without
+        this the pointer only ever moved when the model omitted `<next_task>`
+        — supply it every turn (as live models do) and the phase never
+        advanced at all.
+        """
+        nxt = self._next_open_task()
+        if nxt and nxt[0] != active_phase:
+            self.store.update_session(active_phase=nxt[0])
+            self.dashboard.print(f"[dim]Advanced to phase {nxt[0]}.[/dim]")
+            return nxt[0]
+        return active_phase
+
     def _phase_tasks_complete(self, phase: int) -> bool:
         """True when the phase subplan has tasks and every checkbox is [x]."""
         text = self.store.read_subplan(phase)
@@ -1142,6 +1276,18 @@ class Orchestrator:
                 block.append(line)
             return phase, "\n".join(block).rstrip()
         return None
+
+    def _abort(self, message: str) -> None:
+        """Stop the run for a reason the human must act on.
+
+        Marks the session errored and surfaces the reason prominently — the
+        transcript scrolls, and an unexplained exit is the worst failure mode
+        the TUI has (a live 401 quit the app with the cause off-screen).
+        """
+        self.store.update_session(status="error")
+        self.dashboard.update_status(status="error")
+        self.dashboard.print(f"[bold red]Run stopped: {message}[/bold red]")
+        self.dashboard.session_ended(f"Run stopped — {message}")
 
     def _rollback_current_turn(self) -> None:
         try:

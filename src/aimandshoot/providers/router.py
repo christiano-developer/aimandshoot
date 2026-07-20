@@ -215,6 +215,38 @@ class BudgetExceededError(RouterError):
     """Raised when session cost would exceed the configured budget."""
 
 
+class AuthError(RouterError):
+    """Raised on 401/403 — the credential is missing, expired, or rejected.
+
+    Distinct from a plain RouterError because no amount of retrying or
+    replanning fixes it: the run must stop and tell the human to fix the
+    credential. (A live run once burned three retries plus an architect
+    escalation on a 401 before quitting with the reason off-screen.)
+    """
+
+
+_AUTH_STATUS = {401, 403}
+
+
+def _auth_hint(provider: str) -> str:
+    """What to check, per provider — an auth error is a human's job to fix."""
+    return {
+        "anthropic": "Check ANTHROPIC_API_KEY in .env.aas.",
+        "google": "Check GEMINI_API_KEY in .env.aas — it may be expired or revoked.",
+        "vertex-gemini": "Refresh credentials: gcloud auth application-default login",
+        "vertex": "Refresh credentials: gcloud auth application-default login",
+    }.get(provider, "Check the provider credentials in .env.aas.")
+
+
+def _api_error(code, message: str, provider: str) -> RouterError:
+    """Build the right exception for a non-retryable API status."""
+    if code in _AUTH_STATUS:
+        return AuthError(
+            f"Authentication failed ({code}): {message}  {_auth_hint(provider)}"
+        )
+    return RouterError(f"Non-retryable API error {code}: {message}")
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -331,8 +363,8 @@ def call_model(
                     if attempt < config.max_retries:
                         _backoff(attempt, config.base_backoff, reason=f"status_{code}")
                 else:
-                    raise RouterError(
-                        f"Non-retryable API error {code}: {getattr(e, 'message', str(e))}"
+                    raise _api_error(
+                        code, getattr(e, "message", str(e)), resolved_provider
                     ) from e
             except Exception as e:
                 last_error = e
@@ -418,8 +450,8 @@ def call_model(
                             reason=f"status_{e.status_code}",
                         )
                 else:
-                    raise RouterError(
-                        f"Non-retryable API error {e.status_code}: {e.message}"
+                    raise _api_error(
+                        e.status_code, e.message, resolved_provider
                     ) from e
 
             except anthropic.APITimeoutError as e:
@@ -654,9 +686,7 @@ class ModelConversation:
                             reason=f"status_{e.status_code}",
                         )
                 else:
-                    raise RouterError(
-                        f"Non-retryable API error {e.status_code}: {e.message}"
-                    ) from e
+                    raise _api_error(e.status_code, e.message, self.provider) from e
             except anthropic.APITimeoutError as e:
                 last_error = e
                 retries += 1
@@ -743,9 +773,8 @@ class ModelConversation:
                     if attempt < config.max_retries:
                         _backoff(attempt, config.base_backoff, reason=f"status_{code}")
                 else:
-                    raise RouterError(
-                        f"Non-retryable API error {code}: "
-                        f"{getattr(e, 'message', str(e))}"
+                    raise _api_error(
+                        code, getattr(e, "message", str(e)), self.provider
                     ) from e
             except Exception as e:
                 last_error = e
