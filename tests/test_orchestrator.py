@@ -552,7 +552,9 @@ class TestNoOpTurn:
     """With no test command `tests_passed` is None, so auto-approve used to
     rubber-stamp a turn that wrote nothing and claimed the phase was done."""
 
-    def _orch(self, tmp_path: Path, monkeypatch, mode: str) -> Orchestrator:
+    def _orch(
+        self, tmp_path: Path, monkeypatch, mode: str, xml: str = _NO_OP_XML
+    ) -> Orchestrator:
         import aimandshoot.engine.orchestrator as orch_mod
 
         cfg = OrchestratorConfig(
@@ -564,7 +566,7 @@ class TestNoOpTurn:
         orch.store.write_subplan(1, "# P1\n\n- [ ] t\n- [ ] u\n")
         orch.store.update_session(active_phase=1)
         orch.store.write_current_task("do t")
-        _FakeConvo.script = [_resp(text=_NO_OP_XML)]
+        _FakeConvo.script = [_resp(text=xml)]
         monkeypatch.setattr(orch_mod, "ModelConversation", _FakeConvo)
         monkeypatch.setattr(
             orch_mod,
@@ -587,6 +589,25 @@ class TestNoOpTurn:
         orch = self._orch(tmp_path, monkeypatch, "manual")
         assert orch._execute_turn() is True
         assert "- [x] t" in orch.store.read_subplan(1)  # human approved it
+
+    def test_verified_no_op_is_progress_not_failure(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Changing no files is the right answer when the code already does
+        the job — as long as the turn checks a box to prove it looked."""
+        verified = (
+            "<task_result>Read app.js; both tasks are already implemented."
+            "</task_result>"
+            "<plan_diff><subplan_update>- [x] t\n- [x] u</subplan_update>"
+            "</plan_diff>"
+            "<outcome_summary><what_was_done>verified</what_was_done>"
+            "</outcome_summary>"
+        )
+        orch = self._orch(tmp_path, monkeypatch, "auto", xml=verified)
+        assert orch._execute_turn() is True
+        text = orch.store.read_subplan(1)
+        assert "- [x] t" in text and "- [x] u" in text
+        assert not orch.store.read_session()["retry_counts"]  # not a failed turn
 
 
 class TestSubplanRewriteRejected:
@@ -625,6 +646,8 @@ class TestSubplanRewriteRejected:
         assert "- [x] alpha" in text and "- [x] beta" in text
 
     def test_whitespace_reformatting_still_accepted(self, orch: Orchestrator):
+        """Task identity ignores spacing, but the merge writes the state onto
+        the architect's line — the model's formatting is never adopted."""
         orch.store.initialise()
         orch.store.write_subplan(1, "# Phase 1\n\n- [ ] alpha  task\n")
         orch.store.update_session(active_phase=1)
@@ -632,4 +655,206 @@ class TestSubplanRewriteRejected:
         orch._finalise_turn(
             1, "t", _parsed(subplan_update="- [x]   alpha task\n", next_task="go")
         )
-        assert "- [x]   alpha task" in orch.store.read_subplan(1)
+        assert orch.store.read_subplan(1) == "# Phase 1\n\n- [x] alpha  task\n"
+
+
+class TestSubplanStateMerge:
+    """A partial update naming only the tasks that changed is the shape live
+    models send when verifying existing code — whole-file replacement rejected
+    it, which is what stalled run 6 at 3/26 tasks."""
+
+    def test_partial_update_ticks_only_named_tasks(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(
+            1, "# Phase 1\n\n- [ ] alpha\n- [ ] beta\n- [ ] gamma\n"
+        )
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1,
+            "t",
+            _parsed(subplan_update="- [x] alpha\n- [x] gamma\n", next_task="go"),
+        )
+        text = orch.store.read_subplan(1)
+        assert "- [x] alpha" in text
+        assert "- [ ] beta" in text  # untouched, still open
+        assert "- [x] gamma" in text
+
+    def test_surrounding_prose_is_preserved(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch.store.write_subplan(
+            1,
+            "# Phase 1: Setup\n\nSome notes the architect wrote.\n\n"
+            "- [ ] alpha\n    detail line\n- [ ] beta\n",
+        )
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(1, "t", _parsed(subplan_update="- [x] alpha\n"))
+        text = orch.store.read_subplan(1)
+        assert "Some notes the architect wrote." in text
+        assert "    detail line" in text
+        assert "# Phase 1: Setup" in text
+
+    def test_one_unknown_task_rejects_whole_update(self, orch: Orchestrator):
+        """A single invented task means the list is stale or fabricated — the
+        rest of it cannot be trusted either."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] alpha\n- [ ] beta\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1,
+            "t",
+            _parsed(subplan_update="- [x] alpha\n- [x] not a real task\n"),
+        )
+        text = orch.store.read_subplan(1)
+        assert "not a real task" not in text
+        assert "- [x] alpha" in text  # fallback ticked the first open box
+        assert "- [ ] beta" in text
+
+    def test_regression_is_ignored(self, orch: Orchestrator):
+        """A builder may report a task finished, never un-finish one."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [x] alpha\n- [ ] beta\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1, "t", _parsed(subplan_update="- [ ] alpha\n- [x] beta\n")
+        )
+        text = orch.store.read_subplan(1)
+        assert "- [x] alpha" in text  # not reopened
+        assert "- [x] beta" in text
+
+    def test_no_state_change_falls_back_to_first_open_box(self, orch: Orchestrator):
+        """An echoed-unchanged checklist must not leave an approved turn with
+        nothing to show for itself."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] alpha\n- [ ] beta\n")
+        orch.store.update_session(active_phase=1)
+
+        orch._finalise_turn(
+            1, "t", _parsed(subplan_update="- [ ] alpha\n- [ ] beta\n")
+        )
+        text = orch.store.read_subplan(1)
+        assert "- [x] alpha" in text
+        assert "- [ ] beta" in text
+
+
+# ======================================================================
+# Planning against a codebase that already exists
+# ======================================================================
+
+
+def _init_response(phases: dict, next_task: str = "first thing") -> str:
+    """An architect init reply carrying the given phase subplans."""
+    blocks = "".join(
+        f'<phase number="{n}">{text}</phase>' for n, text in sorted(phases.items())
+    )
+    return (
+        "<task_result><stack>JS</stack><test_command></test_command>"
+        "<master_plan># Goal</master_plan>"
+        f"<subplans>{blocks}</subplans></task_result>"
+        f"<plan_diff><next_task>{next_task}</next_task></plan_diff>"
+        "<outcome_summary><what_was_done>planned</what_was_done></outcome_summary>"
+    )
+
+
+class TestInitStartsAtFirstOpenTask:
+    """The architect is asked to check off what the existing code already
+    satisfies, so a brand-new plan can arrive part-way done. Turn 1 must not
+    re-execute work it just declared finished."""
+
+    def test_pre_checked_tasks_move_the_pointer(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch._apply_init_plan(
+            _init_response(
+                {
+                    1: "# Phase 1\n\n- [x] scaffold\n- [x] styles\n",
+                    2: "# Phase 2\n\n- [ ] add search\n",
+                },
+                next_task="scaffold the app",
+            )
+        )
+        assert orch.store.read_session()["active_phase"] == 2
+        # The architect's next_task named already-finished work; the checkboxes
+        # are the ground truth, so the derived task wins.
+        assert "add search" in orch.store.read_current_task()
+        assert "scaffold the app" not in orch.store.read_current_task()
+
+    def test_fully_satisfied_plan_has_no_current_task(self, orch: Orchestrator):
+        orch.store.initialise()
+        orch._apply_init_plan(
+            _init_response({1: "# Phase 1\n\n- [x] a\n- [x] b\n"}, next_task="do a")
+        )
+        assert orch.store.read_current_task().strip() == ""
+
+    def test_unreconciled_plan_keeps_the_architects_task(self, orch: Orchestrator):
+        """Nothing pre-checked — the greenfield path is unchanged."""
+        orch.store.initialise()
+        orch._apply_init_plan(
+            _init_response({1: "# Phase 1\n\n- [ ] a\n- [ ] b\n"}, next_task="do a")
+        )
+        assert orch.store.read_session()["active_phase"] == 1
+        assert orch.store.read_current_task().strip() == "do a"
+
+
+class TestScanIncludesSources:
+    """Planning from a directory tree alone means the architect cannot tell an
+    empty file from a finished one."""
+
+    def _project(self, tmp_path: Path) -> Path:
+        (tmp_path / "app.js").write_text("function saveTodos() { return 1; }\n")
+        (tmp_path / "index.html").write_text("<h1>Todo</h1>\n")
+        (tmp_path / ".env").write_text("SECRET=hunter2\n")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "util.py").write_text("def helper():\n    pass\n")
+        return tmp_path
+
+    def test_source_contents_reach_the_architect(self, tmp_path: Path):
+        context = Orchestrator.scan_existing_project(self._project(tmp_path))
+        assert "function saveTodos()" in context
+        assert "def helper():" in context
+        assert "### app.js" in context
+
+    def test_secrets_are_never_read(self, tmp_path: Path):
+        context = Orchestrator.scan_existing_project(self._project(tmp_path))
+        assert "hunter2" not in context
+
+    def test_sources_can_be_disabled(self, tmp_path: Path):
+        context = Orchestrator.scan_existing_project(
+            self._project(tmp_path), include_sources=False
+        )
+        assert "function saveTodos()" not in context
+        assert "## Project Structure" in context
+
+    def test_budget_is_respected(self, tmp_path: Path):
+        root = self._project(tmp_path)
+        (root / "big.js").write_text("// padding\n" * 20000)
+        context = Orchestrator.scan_existing_project(root, char_budget=6000)
+        assert len(context) < 12000  # bounded, even against a huge file
+
+    def test_one_huge_file_does_not_starve_the_others(self, tmp_path: Path):
+        """First-come-first-served let a 25KB app.js hide every other file —
+        knowing which files are implemented beats reading one to the end."""
+        root = self._project(tmp_path)
+        (root / "a_huge.js").write_text("// padding\n" * 5000)
+        context = Orchestrator.scan_existing_project(root, char_budget=12000)
+        assert "### a_huge.js" in context
+        assert "### app.js" in context
+        assert "### index.html" in context
+
+    def test_truncated_file_still_lists_its_symbols(self, tmp_path: Path):
+        """A clipped body must still answer 'is this implemented?'."""
+        root = tmp_path
+        body = "// filler\n" * 3000 + "\nfunction deepInTheFile() {}\n"
+        (root / "app.js").write_text(body)
+        context = Orchestrator.scan_existing_project(root, char_budget=4000)
+        assert "… (truncated)" in context or "more lines" in context
+        assert "deepInTheFile" in context  # via the Defines: inventory
+
+    def test_reconciliation_is_demanded_of_the_architect(self, tmp_path: Path):
+        """The scan is useless if the prompt doesn't ask for pre-checked boxes."""
+        import inspect
+
+        source = inspect.getsource(Orchestrator.init_project)
+        assert "RECONCILE THE PLAN WITH WHAT ALREADY EXISTS" in source

@@ -89,6 +89,55 @@ def _checkbox_tasks(text: str) -> list:
     rewrite."""
     return [" ".join(m.group(2).split()) for m in _TASK_LINE_RE.finditer(text)]
 
+
+def _merge_subplan_states(current: str, update: str) -> Optional[tuple]:
+    """Apply the checkbox *states* of `update` onto the task list in `current`.
+
+    A builder reports progress, so an update may move boxes but never define
+    what the boxes are — the task list itself belongs to the architect. This
+    merges rather than replaces, which keeps that invariant while accepting
+    the shape live models actually send: a *partial* list naming only the
+    tasks whose state changed. (Whole-file replacement rejected those, so a
+    model verifying "these three are already done" was told to get lost and
+    the run stalled.) Every task text in the update must already exist on
+    disk — one that does not is an invented or stale list, and the whole
+    update is refused.
+
+    Regressions are ignored: a builder may report a task finished, never
+    un-finish one. Returns (merged_text, newly_ticked_count), or None when the
+    update is not a valid progress report.
+    """
+    states = {}
+    for m in _TASK_LINE_RE.finditer(update):
+        states[" ".join(m.group(2).split())] = m.group(1)
+    if not states:
+        return None
+
+    on_disk = set(_checkbox_tasks(current))
+    unknown = [t for t in states if t not in on_disk]
+    if unknown:
+        log.warning("subplan update names %d task(s) not on disk: %r", len(unknown), unknown[:3])
+        return None
+
+    _RANK = {" ": 0, ">": 1, "x": 2}
+    ticked = 0
+    lines = current.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        m = _TASK_LINE_RE.match(line.rstrip("\n"))
+        if not m:
+            continue
+        new_state = states.get(" ".join(m.group(2).split()))
+        old_state = m.group(1)
+        if new_state is None or _RANK[new_state] <= _RANK[old_state]:
+            continue
+        # Rewrite only the state character — the task's text, indentation and
+        # position on disk are preserved exactly as the architect wrote them.
+        head, _, tail = line.partition(f"[{old_state}]")
+        lines[i] = f"{head}[{new_state}]{tail}"
+        if new_state == "x":
+            ticked += 1
+    return "".join(lines), ticked
+
 # ---------------------------------------------------------------------------
 # OrchestratorConfig
 # ---------------------------------------------------------------------------
@@ -231,6 +280,15 @@ class Orchestrator:
                 f"{context}\n\n"
                 f"Decompose the goal into a master plan and phase subplans that build on "
                 f"the existing codebase. Preserve existing structure where possible.\n\n"
+                f"RECONCILE THE PLAN WITH WHAT ALREADY EXISTS. The source above is "
+                f"the project's real current state, so decide for every task you "
+                f"write whether that code already satisfies it:\n"
+                f'  already satisfied -> "- [x] task description"\n'
+                f'  still to be done  -> "- [ ] task description"\n'
+                f"Each unchecked box costs a full model turn, so leaving finished "
+                f"work unchecked makes the run spend turns rediscovering it. If the "
+                f"existing code already meets the whole goal, say so in the master "
+                f"plan and check every box.\n\n"
                 f"Identify the test command for this project if not already obvious.\n\n"
                 f"Common test commands:\n"
                 f"  Python/pytest:     python -m pytest tests/ -x -q\n"
@@ -568,7 +626,17 @@ class Orchestrator:
                 turn,
                 parsed.task_result.raw[:200],
             )
-            if self.config.approval_mode == "auto":
+            # Writing nothing is the *correct* answer when the code already
+            # satisfies the task — a plan built against a codebase it could
+            # not read is full of such tasks. Ticking an open box is what
+            # separates that from a turn that simply achieved nothing.
+            verified = self._claims_verified_progress(parsed)
+            if verified:
+                self.dashboard.print(
+                    f"[dim]No file changes — {verified} task(s) verified as "
+                    f"already satisfied by the existing code.[/dim]"
+                )
+            elif self.config.approval_mode == "auto":
                 # Nobody is watching in auto mode, and with no test command
                 # `tests_passed` is None — so a turn that wrote nothing while
                 # claiming the phase was finished used to sail through the
@@ -584,10 +652,11 @@ class Orchestrator:
                     f"{self.config.max_retries}).[/yellow]"
                 )
                 return True
-            self.dashboard.print(
-                "[yellow]This turn changed no files — approving it will still "
-                "advance the plan.[/yellow]"
-            )
+            else:
+                self.dashboard.print(
+                    "[yellow]This turn changed no files — approving it will "
+                    "still advance the plan.[/yellow]"
+                )
 
         # Run tests
         test_result = None
@@ -897,18 +966,27 @@ class Orchestrator:
         root: Path,
         respect_gitignore: bool = True,
         protected: Optional[list[str]] = None,
+        include_sources: bool = True,
+        char_budget: int = 24000,
     ) -> str:
         """
-        Scan an existing project and return a context string for Opus.
-        Collects: directory tree, dependency file, README.
+        Scan an existing project and return a context string for the architect.
+        Collects: directory tree, dependency file, README, and — unless
+        `include_sources` is off — the contents of the project's source files.
+
+        The source contents are the point. Planning from a *tree* means the
+        architect can see that `app.js` exists but not that it already
+        contains the function the goal asks for, so it writes a from-scratch
+        plan over finished code and the run spends a turn per task
+        rediscovering that (16 turns for 3 of 26 tasks in one live run). Cost
+        is bounded by `char_budget` and this runs once, at init.
+
         Never reads secrets. Skips gitignored and protected paths.
-        Output is capped at ~8000 chars (~2000 tokens).
         """
         protected = protected or []
         gitignore_patterns = _load_gitignore_patterns(root) if respect_gitignore else []
 
         sections: list[str] = []
-        char_budget = 8000
 
         # 1. Directory tree
         tree_lines = _build_tree(root, gitignore_patterns, respect_gitignore, protected)
@@ -938,6 +1016,15 @@ class Orchestrator:
                 ).splitlines()[:80]
                 readme_text = "\n## README (first 80 lines)\n" + "\n".join(lines)
                 sections.append(readme_text)
+                char_budget -= len(readme_text)
+
+        # 4. Source contents — what is actually implemented
+        if include_sources and char_budget > 1000:
+            source_text = _read_source_files(
+                root, gitignore_patterns, respect_gitignore, protected, char_budget
+            )
+            if source_text:
+                sections.append(source_text)
 
         return "\n".join(sections)
 
@@ -1188,10 +1275,10 @@ class Orchestrator:
         return None
 
     def _apply_subplan_update(self, active_phase: int, text: str) -> bool:
-        """Write a model-supplied `<subplan_update>`, if it is safe to.
+        """Apply a model-supplied `<subplan_update>`, if it is safe to.
 
-        A builder reports *progress*, so an update may only change checkbox
-        states — changing the task list itself is replanning, which belongs to
+        A builder reports *progress*, so an update may only move checkbox
+        states — defining the task list itself is replanning, which belongs to
         the architect. Enforcing that makes a whole class of corruption
         impossible: run 5 replaced Phase 1's tasks with a Phase 3 list, and a
         stale list re-sent under a different phase pointer does the same
@@ -1206,22 +1293,49 @@ class Orchestrator:
             )
             return False
 
-        current_tasks = _checkbox_tasks(self.store.read_subplan(target))
-        new_tasks = _checkbox_tasks(text)
-        if not new_tasks or new_tasks != current_tasks:
+        merged = _merge_subplan_states(self.store.read_subplan(target), text)
+        if merged is None:
             log.warning(
-                "subplan_update for phase %d rewrites the task list "
-                "(%d tasks → %d) — rejected",
-                target, len(current_tasks), len(new_tasks),
+                "subplan_update for phase %d is not a progress report on the "
+                "task list on disk — rejected",
+                target,
             )
             self.dashboard.print(
-                f"[yellow]Subplan update for phase {target} changed the task "
-                f"list, not just its checkboxes — ignored.[/yellow]"
+                f"[yellow]Subplan update for phase {target} named tasks that "
+                f"aren't in the plan — ignored.[/yellow]"
             )
             return False
 
-        self.store.write_subplan(target, text)
+        new_text, ticked = merged
+        if not ticked:
+            # Nothing moved — let the caller tick the executed task instead,
+            # or an approved turn would make no progress at all.
+            return False
+
+        self.store.write_subplan(target, new_text)
+        if ticked > 1:
+            self.dashboard.print(
+                f"[dim]Checked off {ticked} tasks in phase {target}.[/dim]"
+            )
         return True
+
+    def _claims_verified_progress(self, parsed) -> int:
+        """How many open tasks this turn's `<subplan_update>` would tick.
+
+        A turn that writes no files is not automatically a failed turn: when
+        the code already satisfies the task, the correct answer *is* to change
+        nothing and check the box. This asks that question without writing —
+        the actual update is applied later, only if the turn is approved.
+        """
+        text = getattr(parsed.plan_diff, "subplan_update", None)
+        if not text:
+            return 0
+        active_phase = self.store.read_session().get("active_phase") or 1
+        target = self._subplan_update_target(active_phase, text)
+        if target is None:
+            return 0
+        merged = _merge_subplan_states(self.store.read_subplan(target), text)
+        return merged[1] if merged else 0
 
     def _sync_active_phase(self, active_phase: int) -> int:
         """Point `active_phase` at the phase holding the next open task.
@@ -1327,8 +1441,7 @@ class Orchestrator:
         next_match = re.search(
             r"<next_task>(.*?)</next_task>", response_text, re.DOTALL
         )
-        if next_match:
-            self.store.write_current_task(next_match.group(1).strip())
+        next_task = next_match.group(1).strip() if next_match else ""
 
         # Extract stack and test_command detected by Opus
         stack = ""
@@ -1360,11 +1473,62 @@ class Orchestrator:
             test_command=test_command,
             protected=getattr(self, "_pending_protected", []),
         )
+        self._start_at_first_open_task(next_task)
 
         if stack:
             print(f"  Stack detected: {stack}")
         if test_command:
             print(f"  Test command:   {test_command}")
+
+    def _start_at_first_open_task(self, next_task: str) -> None:
+        """Point a fresh plan at its first *open* task.
+
+        An architect planning against an existing codebase is asked to check
+        off what the code already satisfies, so a new plan can arrive part-way
+        done. The pointer and the first task must come from those checkboxes,
+        not from `<next_task>` — otherwise turn 1 re-executes work the
+        architect just declared finished.
+        """
+        pre_checked = 0
+        total = 0
+        for phase in self.store.list_subplans():
+            states = _TASK_LINE_RE.findall(self.store.read_subplan(phase))
+            total += len(states)
+            pre_checked += sum(1 for state, _ in states if state == "x")
+
+        nxt = self._next_open_task()
+        if nxt is None:
+            # Every box checked at init: the codebase already meets the goal.
+            self.store.clear_current_task()
+            if total:
+                self.dashboard.print(
+                    "[green]The existing code already satisfies every task in "
+                    "the plan — nothing to run.[/green]"
+                )
+            return
+
+        phase_n, task_block = nxt
+        if phase_n != 1:
+            self.store.update_session(active_phase=phase_n)
+
+        if pre_checked:
+            self.dashboard.print(
+                f"[dim]Reconciled with the existing code: {pre_checked} of "
+                f"{total} tasks already satisfied.[/dim]"
+            )
+            # The architect's next_task may name work it just checked off, so
+            # take the task from the checkboxes instead.
+            self.store.write_current_task(
+                f"Phase {phase_n} — next task from the subplan:\n\n"
+                f"{task_block}\n\nComplete this task."
+            )
+        elif next_task:
+            self.store.write_current_task(next_task)
+        else:
+            self.store.write_current_task(
+                f"Phase {phase_n} — next task from the subplan:\n\n"
+                f"{task_block}\n\nComplete this task."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1440,6 +1604,141 @@ def _is_gitignored(rel: Path, patterns: list[str]) -> bool:
         if fnmatch.fnmatch(rel.name, pat):
             return True
     return False
+
+
+_SOURCE_SUFFIXES = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".go", ".rs", ".rb", ".java", ".kt", ".swift", ".php",
+    ".c", ".h", ".cc", ".cpp", ".hpp", ".cs",
+    ".html", ".css", ".scss", ".vue", ".svelte", ".sql", ".sh",
+}
+_MAX_SOURCE_FILES = 30
+_MAX_SOURCE_LINES = 400
+
+# Top-level definitions, across the languages in _SOURCE_SUFFIXES.
+_SYMBOL_RE = re.compile(
+    r"^[ \t]*(?:export\s+|async\s+|public\s+|private\s+|static\s+)*"
+    r"(?:function|class|def|struct|interface|type|fn|func)\s+([A-Za-z_]\w*)"
+    r"|^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*"
+    r"(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)",
+    re.MULTILINE,
+)
+
+
+def _symbol_names(text: str) -> list:
+    """Top-level definitions declared in a source file.
+
+    A truncated file still has to answer "is this implemented?", and a list of
+    the functions it defines answers that in a few hundred characters when the
+    bodies would take thousands.
+    """
+    names = []
+    for m in _SYMBOL_RE.finditer(text):
+        name = m.group(1) or m.group(2)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _collect_source_files(
+    root: Path,
+    gitignore_patterns: list[str],
+    respect_gitignore: bool,
+    protected: list[str],
+    max_depth: int = 4,
+) -> list[Path]:
+    """Every readable source file under `root`, using the same exclusions as
+    the tree walk (secrets, gitignore, protected paths, build dirs)."""
+    found: list[Path] = []
+
+    def _walk(path: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(path.iterdir())
+        except (PermissionError, OSError):
+            return
+        for entry in entries:
+            rel = entry.relative_to(root)
+            if any(str(rel).startswith(p.rstrip("/")) for p in protected):
+                continue
+            if respect_gitignore and _is_gitignored(rel, gitignore_patterns):
+                continue
+            if entry.is_dir():
+                if entry.name in _ALWAYS_EXCLUDE_DIRS or any(
+                    entry.name.endswith(s) for s in _ALWAYS_EXCLUDE_SUFFIXES
+                ):
+                    continue
+                _walk(entry, depth + 1)
+            elif entry.suffix.lower() in _SOURCE_SUFFIXES and not _is_secret_file(
+                entry.name
+            ):
+                found.append(entry)
+
+    _walk(root, 1)
+    return found
+
+
+def _read_source_files(
+    root: Path,
+    gitignore_patterns: list[str],
+    respect_gitignore: bool,
+    protected: list[str],
+    char_budget: int,
+) -> str:
+    """Render source-file contents for the architect, within `char_budget`.
+
+    Shallow files come first — an entry point says more about what a project
+    does than a deeply nested helper — and each file is truncated rather than
+    dropped, so a large file still shows the architect that it is implemented.
+    """
+    files = _collect_source_files(
+        root, gitignore_patterns, respect_gitignore, protected
+    )
+    if not files:
+        return ""
+    files.sort(key=lambda p: (len(p.relative_to(root).parts), str(p)))
+
+    # Share the budget across files rather than first-come-first-served: one
+    # 25KB file would otherwise consume the lot and hide every other file,
+    # and knowing *which* files are implemented matters more than reading any
+    # single one to the end.
+    candidates = files[:_MAX_SOURCE_FILES]
+    per_file_cap = max(1500, char_budget // len(candidates))
+
+    blocks = ["\n## Source files (current implementation)"]
+    shown = 0
+    for path in candidates:
+        if char_budget < 400:
+            break
+        rel = path.relative_to(root)
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        clipped = lines[:_MAX_SOURCE_LINES]
+        body = "\n".join(clipped)
+        allowance = min(char_budget, per_file_cap)
+        truncated = len(body) > allowance or len(clipped) < len(lines)
+        if len(body) > allowance:
+            body = body[:allowance] + "\n… (truncated)"
+        elif len(clipped) < len(lines):
+            body += f"\n… ({len(lines) - len(clipped)} more lines)"
+        block = f"\n### {rel}\n```\n{body}\n```"
+        if truncated:
+            # Whether the rest of the file is implemented is the question the
+            # architect has to answer; its symbols answer it cheaply.
+            names = _symbol_names("\n".join(lines))
+            if names:
+                block += "\nDefines: " + ", ".join(names[:60])
+        blocks.append(block)
+        char_budget -= len(block)
+        shown += 1
+
+    omitted = len(files) - shown
+    if omitted > 0:
+        blocks.append(f"\n({omitted} further source file(s) not shown.)")
+    return "\n".join(blocks)
 
 
 def _build_tree(

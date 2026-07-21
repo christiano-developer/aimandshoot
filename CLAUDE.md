@@ -250,12 +250,25 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
 - **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
   `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.
-- **The plan belongs to the engine, not the builder.** A builder's `<subplan_update>` may only
-  change checkbox *states* — if the task texts differ from the file on disk it is a rewrite and
-  is rejected (`_apply_subplan_update`), because rewriting a task list is replanning and belongs
-  to the architect. `active_phase` is likewise re-derived from checkbox ground truth every turn
-  (`_sync_active_phase`), never taken from what the model reports. Both guards exist because a
-  live run overwrote phase 1's task list with phase 3's and reported a phase complete that wasn't.
+- **The plan belongs to the engine, not the builder.** A builder's `<subplan_update>` is *merged*
+  onto the task list on disk — `_merge_subplan_states()` copies checkbox states onto the matching
+  lines and nothing else, so task text, ordering, detail lines and surrounding prose are always
+  the architect's. A task text that isn't already on disk rejects the whole update (invented or
+  stale list), and states only move forward: a builder may report a task finished, never
+  un-finish one. Partial updates naming just the changed tasks are valid — the merge exists
+  because whole-file replacement rejected them, and a model verifying "these three are already
+  done" had no way to say so (a live run stalled at 3/26 tasks over 16 turns). `active_phase` is
+  likewise re-derived from checkbox ground truth every turn (`_sync_active_phase`), never taken
+  from what the model reports. Both guards exist because a live run overwrote phase 1's task list
+  with phase 3's and reported a phase complete that wasn't.
+- **Plans are reconciled against the code that exists.** `scan_existing_project()` sends the
+  architect real source contents (bounded by `char_budget`, plus a symbol inventory for truncated
+  files), and the existing-project prompt requires it to emit `- [x]` for tasks the code already
+  satisfies. `_start_at_first_open_task()` then derives the pointer and first task from those
+  checkboxes rather than `<next_task>`. Planning from a directory tree alone cannot distinguish an
+  empty file from a finished one, so the run pays a model turn per already-done task to
+  rediscover it. Correspondingly, **a turn that changes no files is not automatically a failure** —
+  it is verification when it ticks an open box (`_claims_verified_progress`).
 - **The turn counter is monotonic for the life of a project.** `outcomes/turn_NNNN.md` and
   `snapshots/turn_NNNN/` are keyed by it, so resetting it (e.g. when a new goal retires the
   old plan) would overwrite existing records and leave rollback restoring files from two

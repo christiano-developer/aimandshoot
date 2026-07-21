@@ -69,7 +69,7 @@ _RESPONSE_CONTRACT = """\
   explanation of the work done this turn
   </task_result>
   <plan_diff>
-  <subplan_update>the active phase's full task checklist, with the tasks you completed now marked "- [x]"</subplan_update>
+  <subplan_update>the tasks whose state changed this turn, copied verbatim from the phase checklist and marked "- [x]" (the full checklist is fine too; task text must match the plan exactly)</subplan_update>
   <next_task>name and description of the next task to execute (omit ONLY when every task in every phase is checked)</next_task>
   </plan_diff>
   <outcome_summary>
@@ -92,6 +92,7 @@ def get_default_constraints(stack: str = "", role: str = "builder") -> str:
 - ALWAYS read_file before editing with str_replace — old_str must be copied verbatim from the current file content and must appear exactly once.
 - Use str_replace for edits to existing files; write_file only for new files or full rewrites.
 - If a tool call is rejected, read the error, adjust, and retry — never claim success for a rejected operation.
+- If the existing code already satisfies the task, do NOT rewrite it: verify by reading the files, then check that task off in <subplan_update>. Checking boxes is how progress is recorded — you may check off several at once when you have verified several.
 - Never write to plans/ or .aimandshoot/ — the orchestrator's state is read-only for you.
 - If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
 - When the task's work is complete, stop calling tools and reply with exactly three XML sections:

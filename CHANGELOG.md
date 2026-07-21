@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The architect now plans against the code, not just the file names.**
+  `scan_existing_project()` sent a directory tree, one dependency file and the README —
+  never file contents — so the architect could see that `app.js` existed but not that it
+  already contained the function the goal asked for. It wrote from-scratch plans over
+  finished codebases, and the run then spent a model turn per task rediscovering that.
+  The scan now includes source contents within a char budget (shared across files so one
+  25KB file can't hide the rest, with a symbol inventory for anything truncated), and the
+  existing-project prompt requires the architect to mark tasks the existing code already
+  satisfies as `- [x]`. A plan for an existing project therefore starts reconciled, and
+  `_start_at_first_open_task()` points the run at the first genuinely open task instead of
+  trusting `<next_task>` — which may name work the architect just checked off.
+- **A builder's `<subplan_update>` is merged onto the plan, not written over it.**
+  Updates whose task list wasn't byte-identical to disk were rejected wholesale, including
+  a *partial* list naming only the tasks whose state changed — which is exactly what a
+  model sends when it verifies existing code. `_merge_subplan_states()` copies checkbox
+  states onto the matching lines and nothing else, so task text, ordering, detail lines and
+  surrounding prose stay the architect's. A task text absent from disk still rejects the
+  whole update, and states only move forward: a builder may report a task finished, never
+  un-finish one.
 - **The wizard detects what's in the directory instead of asking.** The old
   New project / Existing project / Resume session menu asked the user to classify a
   directory the filesystem already describes — and picking "Existing project" on a live
@@ -27,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count would overwrite the previous plan's records and leave rollback restoring a mix.
 
 ### Fixed
+- **A turn that changes no files is no longer treated as a failure when it verified
+  something.** Writing nothing is the correct answer when the code already satisfies the
+  task, but auto mode recorded it as a retry — so a correct answer burned the retry budget
+  into an architect escalation. A no-op turn that checks at least one open box now counts as
+  progress; one that checks none is still a failed attempt.
 - The wizard's budget and approval-mode answers are now persisted to `config.yaml`. They
   were collected per-run and dropped, so resuming a session silently reverted to manual
   approval and the default $10 budget.
