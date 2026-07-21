@@ -67,14 +67,13 @@ MENU_REJECT = (
 )
 
 MENU_ENDED = (
-    "  [bold]run finished[/bold]  ·  scroll the transcript with PgUp/PgDn"
-    "  ·  [bold cyan][q][/bold cyan] exit"
+    "  [bold]run finished[/bold]  ·  [cyan]/do <task>[/cyan] continues"
+    "  ·  PgUp/PgDn scrolls  ·  [bold cyan][q][/bold cyan] exit"
 )
 
-CONFIRM_REPLAN = (
-    "  [bold yellow]⚠ Force architect replan?[/bold yellow] escalates the current task"
-    " to the architect\n"
-    "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
+MENU_REPLAN = (
+    "  [bold blue]⟳ replan[/bold blue] — what should the architect do differently?"
+    "  ·  Enter to send  ·  Escape to cancel"
 )
 
 CONFIRM_ROLLBACK = (
@@ -85,12 +84,22 @@ CONFIRM_ROLLBACK = (
 
 PROMPT_PLACEHOLDER = "steer the agent — text saves a note · /commands · [?] help"
 PROMPT_PLACEHOLDER_REJECT = "why are you rejecting this turn?"
+PROMPT_PLACEHOLDER_REPLAN = "what should the architect change? (blank replans anyway)"
+
+# Input modes that capture a line of text for a pending decision, rather than
+# saving it as a steering note.
+_CAPTURE_MODES = {
+    "reject": (MENU_REJECT, PROMPT_PLACEHOLDER_REJECT, "reject:"),
+    "replan": (MENU_REPLAN, PROMPT_PLACEHOLDER_REPLAN, "replan:"),
+}
 
 HELP_MARKUP = "\n".join(
     [
         "[bold]The prompt box (always active)[/bold]",
         "",
-        "  Plain text + Enter — saved as a steering note for the next prompt.",
+        "  Plain text + Enter — saved as a steering note for the [bold]next[/bold] "
+        "prompt only.",
+        "  For a rule that must hold every turn, use [cyan]/constraint[/cyan].",
         "  Submit an empty note to clear a saved one.",
         "  Escape clears what you typed (a saved note is kept).",
         "",
@@ -102,16 +111,20 @@ HELP_MARKUP = "\n".join(
         "  [bold yellow]t[/bold yellow]  view test output",
         "  [bold white]e[/bold white]  open changed files in $EDITOR (TUI suspends)",
         "  [bold magenta]p[/bold magenta]  pause the session",
-        "  [bold blue]o[/bold blue]  force an architect replan (asks to confirm)",
+        "  [bold blue]o[/bold blue]  force an architect replan — the box asks what "
+        "to change",
         "",
         "[bold]Slash commands[/bold]",
         "",
-        "  [cyan]/do <task>[/cyan]     inject a specific task for the next turn",
-        "  [cyan]/plan <note>[/cyan]   send a planning note to the architect",
-        "  [cyan]/skip[/cyan]          skip the current task",
-        "  [cyan]/rollback[/cyan]      roll back the last turn (asks to confirm)",
-        "  [cyan]/pause[/cyan]         pause the session",
-        "  [cyan]/help[/cyan]          list commands in the transcript",
+        "  [cyan]/do <task>[/cyan]         inject a task — also continues a "
+        "finished run",
+        "  [cyan]/constraint <rule>[/cyan] standing rule for every turn "
+        "(blank lists them)",
+        "  [cyan]/plan <note>[/cyan]       send a planning note to the architect",
+        "  [cyan]/skip[/cyan]              skip the current task",
+        "  [cyan]/rollback[/cyan]          roll back the last turn (asks to confirm)",
+        "  [cyan]/pause[/cyan]             pause the session",
+        "  [cyan]/help[/cyan]              list commands in the transcript",
         "",
         "[bold]Session config (applies next turn)[/bold]",
         "",
@@ -213,7 +226,7 @@ class PromptInput(Input):
                 return
 
         if event.key == "escape":
-            if app._input_mode == "reject":
+            if app._input_mode in _CAPTURE_MODES:
                 app._exit_reject_mode()
             elif app._mode == "confirm":
                 app._cancel_confirm()
@@ -354,6 +367,9 @@ class AimandshootApp(App):
         self._busy_op: str = "starting"
         self._busy_since: float = time.monotonic()
         self._ended = False  # run finished — transcript stays up until 'q'
+        self._restart_event = threading.Event()
+        self._restart_requested = False
+        self._shutting_down = False
         # UI modes: _mode ∈ {menu, confirm}; _input_mode ∈ {note, reject}.
         self._mode: str = "menu"
         self._confirm_kind: str = "replan"
@@ -363,6 +379,7 @@ class AimandshootApp(App):
         self._palette_matches: list = []  # commands currently shown in the palette
         self._commands = [
             ("/do ", "Execute mode — inject as next task"),
+            ("/constraint ", "Standing rule — applies to every turn"),
             ("/plan ", "Discuss mode — sends to the architect"),
             ("/skip", "Skip current task"),
             ("/rollback", "Rollback last turn"),
@@ -503,6 +520,35 @@ class AimandshootApp(App):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Run lifecycle — ended state and restart
+    # ------------------------------------------------------------------
+
+    def request_restart(self) -> None:
+        """Ask the runner to start the orchestrator loop again."""
+        self._restart_requested = True
+        self._ended = False
+        self._append_transcript("  [bold cyan]▶ continuing the run…[/bold cyan]")
+        self._refresh_menu()
+        self._restart_event.set()
+
+    def wait_for_restart(self) -> bool:
+        """Block the orchestrator thread until a restart is asked for.
+
+        Returns False when the app is shutting down, which is how the runner
+        thread learns to stop waiting and exit.
+        """
+        self._restart_event.wait()
+        self._restart_event.clear()
+        return self._restart_requested and not self._shutting_down
+
+    def exit(self, *args, **kwargs):  # type: ignore[override]
+        # A thread parked in wait_for_restart() would otherwise keep waiting
+        # for an event that can no longer arrive.
+        self._shutting_down = True
+        self._restart_event.set()
+        return super().exit(*args, **kwargs)
+
     def session_ended(self, message: str = "Session ended") -> None:
         """Put the workspace into its terminal state — the run is over, but
         the transcript stays readable until the user chooses to leave."""
@@ -518,9 +564,12 @@ class AimandshootApp(App):
 
     def _apply_ended(self, message: str) -> None:
         self._ended = True
+        self._restart_requested = False
         self._waiting = False
         self._append_transcript(f"\n  [bold]{escape(message)}[/bold]")
-        self._append_transcript("  [dim]Press q to exit.[/dim]")
+        self._append_transcript(
+            "  [dim]/do <task> continues the run · q exits.[/dim]"
+        )
         self._refresh_menu()
 
     # ------------------------------------------------------------------
@@ -539,11 +588,9 @@ class AimandshootApp(App):
         except Exception:
             return
         if self._mode == "confirm":
-            bar.update(
-                CONFIRM_ROLLBACK if self._confirm_kind == "rollback" else CONFIRM_REPLAN
-            )
-        elif self._input_mode == "reject":
-            bar.update(MENU_REJECT)
+            bar.update(CONFIRM_ROLLBACK)
+        elif self._input_mode in _CAPTURE_MODES:
+            bar.update(_CAPTURE_MODES[self._input_mode][0])
         elif self._ended:
             bar.update(MENU_ENDED)
         elif self._waiting:
@@ -577,7 +624,7 @@ class AimandshootApp(App):
         self._waiting = False
         self._decision = decision
         self._mode = "menu"
-        if self._input_mode == "reject":
+        if self._input_mode in _CAPTURE_MODES:
             self._exit_reject_mode(refresh=False)
         self._refresh_menu()
         self._event.set()
@@ -594,13 +641,17 @@ class AimandshootApp(App):
             # The human is likely tabbed away — ring once when input is needed.
             self.bell()
 
-    def _enter_reject_mode(self) -> None:
-        self._input_mode = "reject"
+    def _enter_capture_mode(self, kind: str) -> None:
+        """Switch the prompt box to capturing a line of text for a decision."""
+        self._input_mode = kind
         prompt = self.query_one("#prompt-input", PromptInput)
         prompt.value = ""
-        prompt.placeholder = PROMPT_PLACEHOLDER_REJECT
+        prompt.placeholder = _CAPTURE_MODES[kind][1]
         prompt.focus()
         self._refresh_menu()
+
+    def _enter_reject_mode(self) -> None:
+        self._enter_capture_mode("reject")
 
     def _exit_reject_mode(self, refresh: bool = True) -> None:
         self._input_mode = "note"
@@ -635,10 +686,7 @@ class AimandshootApp(App):
 
         if self._mode == "confirm":
             if key == "y":
-                if self._confirm_kind == "rollback":
-                    self._decide("rollback_confirmed")
-                else:
-                    self._decide("o")
+                self._decide("rollback_confirmed")
                 return True
             if key in ("n", "escape"):
                 self._cancel_confirm()
@@ -652,7 +700,7 @@ class AimandshootApp(App):
                 return True
             return False
 
-        if not self._waiting or self._input_mode == "reject":
+        if not self._waiting or self._input_mode in _CAPTURE_MODES:
             return False
 
         if key in ("a", "e", "p"):
@@ -668,7 +716,12 @@ class AimandshootApp(App):
             self._open_tests()
             return True
         if key == "o":
-            self._enter_confirm("replan")
+            # Asking for the reason *is* the confirmation — and unlike the old
+            # y/n gate it gives the architect something to act on. A replan
+            # with no reason reaches it as "the builder failed", which is how
+            # a run once got replanned straight back onto the stack the human
+            # was trying to get rid of.
+            self._enter_capture_mode("replan")
             return True
         return False
 
@@ -740,8 +793,8 @@ class AimandshootApp(App):
             return
         text = event.value.strip()
 
-        if self._input_mode == "reject":
-            self._decide(f"reject:{text}")
+        if self._input_mode in _CAPTURE_MODES:
+            self._decide(f"{_CAPTURE_MODES[self._input_mode][2]}{text}")
             return
 
         if text.startswith("/"):
@@ -779,8 +832,34 @@ class AimandshootApp(App):
                 store.write_current_task(args)
                 store.append_audit("human_command", {"command": "/do", "args": args})
                 self.transcript(f"  [blue]▶ task set:[/blue] {escape(args[:80])}")
+                if self._ended:
+                    # The loop has exited, so writing current_task.md would
+                    # leave the task sitting on disk with nothing reading it —
+                    # which is what "the run is finished, now what?" felt like.
+                    self.request_restart()
             else:
                 self.transcript("  [red]✖ /do requires a task description[/red]")
+
+        elif cmd == "/constraint":
+            if args:
+                store.add_constraint(args)
+                store.append_audit(
+                    "human_command", {"command": "/constraint", "args": args}
+                )
+                self.transcript(
+                    f"  [green]⚑ constraint added:[/green] {escape(args[:80])}"
+                )
+            else:
+                current = store.read_constraints()
+                if current:
+                    self.transcript("  [bold]Standing constraints[/bold]")
+                    for line in current.splitlines():
+                        self.transcript(f"  [green]{escape(line)}[/green]")
+                else:
+                    self.transcript(
+                        "  [dim]No standing constraints. "
+                        "/constraint <rule> adds one.[/dim]"
+                    )
 
         elif cmd == "/plan":
             if args:

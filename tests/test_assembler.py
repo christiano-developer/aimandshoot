@@ -405,3 +405,54 @@ class TestRecentHistory:
         cfg = AssemblerConfig(recent_turns=3, budget_recent_history=100)
         result = assemble_prompt(seeded_store, role="sonnet", config=cfg)
         assert "recent_history" in result.truncated_sections
+
+
+class TestSteeringReachesTheArchitect:
+    """A live run was told "no external deps" and installed Tailwind one turn
+    later; the replan that followed kept the same stack. The note never
+    reached the architect and the replan never said why it was called."""
+
+    def test_replan_prompt_carries_the_humans_reason(self, seeded_store: PlanStore):
+        result = assemble_opus_replan_prompt(
+            seeded_store,
+            trigger="human_replan",
+            reason="plain HTML/CSS/JS, no build step",
+        )
+        assert "plain HTML/CSS/JS, no build step" in result.text
+        assert "human asked for this replan" in result.text.lower()
+
+    def test_replan_prompt_reads_the_human_note(self, seeded_store: PlanStore):
+        seeded_store.write_human_note("stop adding dependencies")
+        result = assemble_opus_replan_prompt(seeded_store, trigger="human_replan")
+        assert "stop adding dependencies" in result.text
+
+    def test_replan_prompt_carries_standing_constraints(
+        self, seeded_store: PlanStore
+    ):
+        seeded_store.add_constraint("no external dependencies")
+        result = assemble_opus_replan_prompt(seeded_store, trigger="phase_complete")
+        assert "no external dependencies" in result.text
+        assert "HARD CONSTRAINTS" in result.text
+
+    def test_no_reason_leaves_the_prompt_unchanged(self, seeded_store: PlanStore):
+        result = assemble_opus_replan_prompt(seeded_store, trigger="retry_exhausted")
+        assert "human asked for this replan" not in result.text.lower()
+
+
+class TestConstraintsReachEveryTurn:
+    def test_constraints_are_in_the_builder_prompt(self, seeded_store: PlanStore):
+        seeded_store.add_constraint("no external dependencies")
+        result = assemble_prompt(seeded_store)
+        assert "no external dependencies" in result.text
+        assert "HARD CONSTRAINTS" in result.text
+
+    def test_constraints_are_cached_not_per_turn(self, seeded_store: PlanStore):
+        """They belong in the stable block: a rule that holds every turn
+        should not re-bill as fresh input tokens on every call."""
+        seeded_store.add_constraint("no external dependencies")
+        result = assemble_prompt(seeded_store)
+        assert any("no external dependencies" in b for b in result.cached_blocks)
+
+    def test_no_constraints_adds_nothing(self, seeded_store: PlanStore):
+        result = assemble_prompt(seeded_store)
+        assert "HARD CONSTRAINTS" not in result.text

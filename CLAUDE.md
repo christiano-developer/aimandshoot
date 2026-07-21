@@ -163,7 +163,8 @@ project-root/
 │   ├── master_plan.md       # Top-level goal, phases, constraints (Opus writes)
 │   ├── current_task.md      # Active task definition (Opus writes)
 │   ├── completed.md         # Append-only log of completed turns
-│   ├── human_note.md        # Human steering note (injected into next prompt)
+│   ├── human_note.md        # Human steering note — one turn, then cleared
+│   ├── constraints.md       # Standing human rules — every turn, survives archiving
 │   ├── subplans/phaseN.md   # Per-phase task lists with checkbox states
 │   └── archive/<stamp>/     # Plans retired by a new goal (archive_plans())
 ├── outcomes/
@@ -269,6 +270,18 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   empty file from a finished one, so the run pays a model turn per already-done task to
   rediscover it. Correspondingly, **a turn that changes no files is not automatically a failure** —
   it is verification when it ticks an open box (`_claims_verified_progress`).
+- **A steering note lasts one turn; a constraint lasts the project.** Plain text in the prompt box
+  writes `plans/human_note.md`, which `_finalise_turn` clears once consumed. `/constraint <rule>`
+  appends to `plans/constraints.md`, which joins the *cached* constraints block of every builder
+  prompt and every replan prompt, and survives `archive_plans()` — it describes the project, not
+  the plan. Routing a standing rule through the one-turn channel is why a live run installed the
+  dependencies it had been told not to use, one turn later.
+- **A replan says who asked and why.** `Decision.REPLAN` passes `trigger="human_replan"` and the
+  human's reason through `_escalate_to_opus(..., trigger=, reason=)` into
+  `assemble_opus_replan_prompt`, which also reads the note and the standing constraints. It used to
+  hardcode `trigger="retry_exhausted"` with no reason and never read the note, so "I want a
+  different stack" arrived as "the builder failed this task three times" and the architect rebuilt
+  the plan it already had.
 - **The turn counter is monotonic for the life of a project.** `outcomes/turn_NNNN.md` and
   `snapshots/turn_NNNN/` are keyed by it, so resetting it (e.g. when a new goal retires the
   old plan) would overwrite existing records and leave rollback restoring files from two

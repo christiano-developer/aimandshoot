@@ -32,6 +32,9 @@ class ApprovalResult:
     reject_note: Optional[str] = None
     edited_files: Optional[dict] = None
     raw_decision: Optional[str] = None
+    # Why the human wants a replan. Without it the architect is only told the
+    # builder failed, and rebuilds the plan it already had.
+    replan_reason: Optional[str] = None
 
 
 @dataclass
@@ -182,6 +185,10 @@ def _parse_decision(raw: str, file_diffs: list) -> ApprovalResult:
     if raw.startswith("reject:"):
         note = raw[7:].strip() or None
         return ApprovalResult(decision=Decision.REJECT, reject_note=note)
+
+    if raw.startswith("replan:"):
+        reason = raw[7:].strip() or None
+        return ApprovalResult(decision=Decision.REPLAN, replan_reason=reason)
 
     if raw == "rollback_confirmed":
         # Pass through raw decision for the orchestrator to handle

@@ -730,7 +730,12 @@ class Orchestrator:
             return False
 
         elif approval.decision == Decision.REPLAN:
-            return self._escalate_to_opus(task_name, retry_status.history)
+            return self._escalate_to_opus(
+                task_name,
+                retry_status.history,
+                trigger="human_replan",
+                reason=approval.replan_reason or "",
+            )
 
         return True
 
@@ -738,7 +743,13 @@ class Orchestrator:
     # Opus escalation
     # ------------------------------------------------------------------
 
-    def _escalate_to_opus(self, task_name: str, failure_history: list) -> bool:
+    def _escalate_to_opus(
+        self,
+        task_name: str,
+        failure_history: list,
+        trigger: str = "retry_exhausted",
+        reason: str = "",
+    ) -> bool:
         session = self.store.read_session()
         opus_count = session.get("opus_call_count", 0) + 1
         self.store.update_session(opus_call_count=opus_count)
@@ -748,11 +759,18 @@ class Orchestrator:
             operation="replanning...",
             opus_call_count=opus_count,
         )
+        if reason:
+            self.dashboard.print(f"[blue]Replanning — {reason[:120]}[/blue]")
 
+        # The trigger tells the architect what kind of call this is. A human
+        # asking for a different direction used to arrive labelled
+        # "retry_exhausted" — indistinguishable from a builder that failed
+        # three times, so the architect rebuilt the plan it already had.
         assembled = assemble_opus_replan_prompt(
             self.store,
-            trigger="retry_exhausted",
+            trigger=trigger,
             failure_history=failure_history,
+            reason=reason,
         )
 
         try:

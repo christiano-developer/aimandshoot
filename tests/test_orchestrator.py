@@ -858,3 +858,59 @@ class TestScanIncludesSources:
 
         source = inspect.getsource(Orchestrator.init_project)
         assert "RECONCILE THE PLAN WITH WHAT ALREADY EXISTS" in source
+
+
+# ======================================================================
+# Human replan carries its own trigger and reason
+# ======================================================================
+
+
+class TestHumanReplanIsLabelled:
+    """A human asking for a different direction used to reach the architect
+    as trigger='retry_exhausted' with no reason — indistinguishable from a
+    builder that failed three times, so the plan came back unchanged."""
+
+    def _orch(self, tmp_path: Path, monkeypatch, decision_raw: str):
+        import aimandshoot.engine.orchestrator as orch_mod
+        from aimandshoot.ui.approvals import _parse_decision
+
+        cfg = OrchestratorConfig(
+            root=tmp_path, api_key="k", dashboard_enabled=False
+        )
+        orch = Orchestrator(cfg)
+        orch.store.initialise()
+        orch.store.write_master_plan("# Goal")
+        orch.store.write_subplan(1, "# P1\n\n- [ ] t\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_current_task("do t")
+        _FakeConvo.script = [_resp(text=_FINAL_XML)]
+        monkeypatch.setattr(orch_mod, "ModelConversation", _FakeConvo)
+        monkeypatch.setattr(
+            orch_mod,
+            "request_approval",
+            lambda summary, mode: _parse_decision(decision_raw, []),
+        )
+
+        captured = {}
+
+        def fake_escalate(task_name, history, trigger="retry_exhausted", reason=""):
+            captured["trigger"] = trigger
+            captured["reason"] = reason
+            return False
+
+        monkeypatch.setattr(orch, "_escalate_to_opus", fake_escalate)
+        return orch, captured
+
+    def test_reason_reaches_the_architect(self, tmp_path: Path, monkeypatch):
+        orch, captured = self._orch(
+            tmp_path, monkeypatch, "replan:plain html/css/js, no build step"
+        )
+        orch._execute_turn()
+        assert captured["trigger"] == "human_replan"
+        assert captured["reason"] == "plain html/css/js, no build step"
+
+    def test_bare_replan_still_labelled_human(self, tmp_path: Path, monkeypatch):
+        orch, captured = self._orch(tmp_path, monkeypatch, "o")
+        orch._execute_turn()
+        assert captured["trigger"] == "human_replan"
+        assert captured["reason"] == ""

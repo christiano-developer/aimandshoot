@@ -42,6 +42,7 @@ COMPLETED_FILE = PLANS_DIR / "completed.md"
 SESSION_FILE = META_DIR / "session.json"
 AUDIT_FILE = META_DIR / "audit.jsonl"
 HUMAN_NOTE_FILE = PLANS_DIR / "human_note.md"
+CONSTRAINTS_FILE = PLANS_DIR / "constraints.md"
 ARCHIVE_DIR = PLANS_DIR / "archive"
 
 # Human-readable development logs the agent maintains in the TARGET project
@@ -162,6 +163,38 @@ class PlanStore:
         self._write_text(HUMAN_NOTE_FILE, "")
 
     # ------------------------------------------------------------------
+    # Durable constraints
+    # ------------------------------------------------------------------
+
+    def read_constraints(self) -> str:
+        """Standing rules the human has set for this project.
+
+        A steering note applies to one turn and is cleared; a constraint
+        ("no external dependencies") has to hold for every turn or the run
+        drifts straight back. Same box in the UI, two lifetimes — one live
+        run installed Tailwind one turn after being told not to, because the
+        only channel available forgot.
+        """
+        return self._read_text(CONSTRAINTS_FILE).strip()
+
+    def add_constraint(self, text: str) -> None:
+        """Append a standing rule, ignoring exact duplicates."""
+        text = " ".join(text.split())
+        if not text:
+            return
+        current = self.read_constraints()
+        lines = [ln.strip() for ln in current.splitlines() if ln.strip()]
+        entry = f"- {text}"
+        if entry in lines:
+            return
+        lines.append(entry)
+        self._write_text(CONSTRAINTS_FILE, "\n".join(lines))
+
+    def clear_constraints(self) -> None:
+        """Drop every standing rule."""
+        self._write_text(CONSTRAINTS_FILE, "")
+
+    # ------------------------------------------------------------------
     # Subplans
     # ------------------------------------------------------------------
 
@@ -237,6 +270,10 @@ class PlanStore:
         restarting at 1 would overwrite the previous plan's records and leave
         rollback restoring a mix of two plans. Archiving retires the *plan*,
         not the ledger — the audit log stays append-only across goals.
+
+        Standing constraints are preserved too: "no external dependencies"
+        describes the project, not the plan, and a new goal in the same
+        codebase inherits it. `clear_constraints()` is the way to drop them.
         """
         with self._lock:
             movable = [

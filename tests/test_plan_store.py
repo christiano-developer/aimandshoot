@@ -436,3 +436,47 @@ class TestArchivePlans:
         store.write_subplan(1, "# Phase 1\n\n- [ ] fresh\n")
         assert store.list_subplans() == [1]
         assert "New goal" in store.read_master_plan()
+
+
+class TestDurableConstraints:
+    """A steering note applies to one turn; a constraint has to hold for every
+    turn or the run drifts straight back — one live run installed the
+    dependencies it had been told not to use, one turn later."""
+
+    def test_add_and_read(self, plan_store: PlanStore):
+        plan_store.initialise()
+        plan_store.add_constraint("no external dependencies")
+        plan_store.add_constraint("plain HTML/CSS/JS")
+        text = plan_store.read_constraints()
+        assert "- no external dependencies" in text
+        assert "- plain HTML/CSS/JS" in text
+
+    def test_duplicates_are_ignored(self, plan_store: PlanStore):
+        plan_store.initialise()
+        plan_store.add_constraint("no external deps")
+        plan_store.add_constraint("no  external   deps")  # same rule, sloppy spacing
+        assert plan_store.read_constraints().count("no external deps") == 1
+
+    def test_blank_is_not_stored(self, plan_store: PlanStore):
+        plan_store.initialise()
+        plan_store.add_constraint("   ")
+        assert plan_store.read_constraints() == ""
+
+    def test_clear(self, plan_store: PlanStore):
+        plan_store.initialise()
+        plan_store.add_constraint("no external deps")
+        plan_store.clear_constraints()
+        assert plan_store.read_constraints() == ""
+
+    def test_constraints_survive_archiving(self, plan_store: PlanStore):
+        """A constraint describes the project, not the plan — a new goal in
+        the same codebase inherits it."""
+        plan_store.initialise()
+        plan_store.write_master_plan("# Old goal")
+        plan_store.write_subplan(1, "# P1\n\n- [ ] a\n")
+        plan_store.add_constraint("no external dependencies")
+
+        plan_store.archive_plans()
+
+        assert "no external dependencies" in plan_store.read_constraints()
+        assert plan_store.read_master_plan().strip() == ""

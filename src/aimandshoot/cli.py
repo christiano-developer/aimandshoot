@@ -910,18 +910,19 @@ def _detect_stack(context: str) -> str:
     return ""
 
 
-def _run_with_tui(orch: "Orchestrator") -> None:
-    """Launch the TUI with the orchestrator running in a background thread."""
-    from .ui.tui import AimandshootApp
+def run_orchestrator_loop(orch: "Orchestrator", app) -> None:
+    """Drive the orchestrator for the life of the TUI, restarts included.
 
-    app = AimandshootApp()
-    app.set_session_config(orch.config)  # live config panel edits mutate this
+    The TUI is NOT torn down when a run returns. Quitting on exit destroyed
+    the transcript at the moment it mattered most: a run that stopped on an
+    API error flashed the reason and vanished.
 
-    def run_orch():
-        # The TUI is NOT torn down when the loop returns. Quitting on exit
-        # destroyed the transcript at the moment it mattered most: a run that
-        # stopped on an API error flashed the reason and vanished. The
-        # workspace stays up in its ended state until the user presses q.
+    "Ended" is also not final. A run that finished its plan can be handed more
+    work with `/do`, which wakes this loop — otherwise the task lands in
+    `current_task.md` and sits there, because the process that reads it has
+    already stopped.
+    """
+    while True:
         try:
             orch.run()
             app.session_ended("Session ended")
@@ -929,7 +930,19 @@ def _run_with_tui(orch: "Orchestrator") -> None:
             log.exception("orchestrator failed")
             app.session_ended(f"Stopped: {e}")
 
-    t = threading.Thread(target=run_orch, daemon=True)
+        if not app.wait_for_restart():
+            return
+        orch.store.update_session(status="idle")
+
+
+def _run_with_tui(orch: "Orchestrator") -> None:
+    """Launch the TUI with the orchestrator running in a background thread."""
+    from .ui.tui import AimandshootApp
+
+    app = AimandshootApp()
+    app.set_session_config(orch.config)  # live config panel edits mutate this
+
+    t = threading.Thread(target=run_orchestrator_loop, args=(orch, app), daemon=True)
     t.start()
     app.run()
 

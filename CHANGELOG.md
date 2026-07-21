@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`/constraint <rule>` — a standing rule that applies to every turn.** Plain text in the
+  prompt box is a *steering note*: it reaches one builder turn and is then cleared. That
+  is the wrong lifetime for "no external dependencies", and a live run proved it by
+  installing Tailwind one turn after being told not to. Constraints live in
+  `plans/constraints.md`, join the cached constraints block of every builder prompt and
+  every replan prompt, and survive `archive_plans()` — they describe the project, not the
+  plan. Bare `/constraint` lists them; the model cannot write the file.
+- **`/do` on a finished run continues it.** When the plan was complete the loop had already
+  exited, so `/do` wrote `current_task.md` and nothing was left reading it — continuing
+  meant quitting and re-entering the wizard. It now wakes the runner loop.
+
 ### Changed
+- **A replan tells the architect who asked and why.** `Decision.REPLAN` hardcoded
+  `trigger="retry_exhausted"` and carried no reason, so a human asking for a different
+  stack was indistinguishable from a builder that had failed the same task three times —
+  and the architect rebuilt the plan it already had. `o` now opens a prompt for the reason
+  (typing it *is* the confirmation, replacing the y/n gate), the trigger is `human_replan`,
+  and `assemble_opus_replan_prompt()` reads the reason, the steering note and the standing
+  constraints. It previously read none of the three.
 - **The architect now plans against the code, not just the file names.**
   `scan_existing_project()` sent a directory tree, one dependency file and the README —
   never file contents — so the architect could see that `app.js` existed but not that it

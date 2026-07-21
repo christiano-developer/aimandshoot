@@ -181,36 +181,70 @@ def test_reject_escape_returns_to_menu_still_waiting():
 
 
 # ---------------------------------------------------------------------------
-# Replan confirm
+# Replan — the box asks what to change
 # ---------------------------------------------------------------------------
 
 
-def test_replan_confirm_flow():
+def test_replan_asks_for_a_reason():
+    """A replan with no reason reaches the architect as 'the builder failed',
+    which once replanned a run straight back onto the stack the human was
+    trying to get rid of."""
+
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             app._waiting = True
             await pilot.press("o")
-            assert app._mode == "confirm"
+            assert app._input_mode == "replan"
             bar = str(app.query_one("#menu-bar").render())
             assert "replan" in bar.lower()
-            await pilot.press("y")
-            assert app._decision == "o"
+
+            prompt = app.query_one("#prompt-input")
+            prompt.value = "plain html/css/js, no build step"
+            await pilot.press("enter")
+            assert app._decision == "replan:plain html/css/js, no build step"
             assert app._event.is_set()
 
     run(inner())
 
 
-def test_replan_confirm_cancel():
+def test_replan_with_empty_reason_still_replans():
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             app._waiting = True
             await pilot.press("o")
-            await pilot.press("n")
-            assert app._mode == "menu"
+            await pilot.press("enter")
+            assert app._decision == "replan:"
+
+    run(inner())
+
+
+def test_replan_reason_can_be_cancelled():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("o")
+            await pilot.press("escape")
+            assert app._input_mode == "note"
             assert app._waiting is True
             assert app._decision is None
+
+    run(inner())
+
+
+def test_typing_in_replan_mode_does_not_fire_hotkeys():
+    """The reason is prose — 'a' in the middle of it must not approve."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("o")
+            await pilot.press("a")
+            assert app._decision is None
+            assert app.query_one("#prompt-input").value == "a"
 
     run(inner())
 
@@ -604,7 +638,49 @@ def test_session_ended_keeps_app_alive_and_shows_reason():
                 seg.text for line in log.lines for seg in line._segments
             )
             assert "Authentication failed" in text
-            assert "Press q to exit" in text
+            assert "q exits" in text
+
+    run(inner())
+
+
+def test_do_on_a_finished_run_requests_a_restart(tmp_path):
+    """A finished run used to be a dead end: /do wrote current_task.md and
+    nothing was left reading it."""
+
+    async def inner():
+        from aimandshoot.state.plan_store import PlanStore
+
+        store = PlanStore(tmp_path)
+        store.initialise()
+
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app.set_store(store)
+            app._apply_ended("Session ended")
+            await pilot.pause()
+
+            app._handle_slash_command("/do redesign the UI", store)
+            await pilot.pause()
+
+            assert app._restart_requested is True
+            assert app._ended is False  # back to a live run
+            assert app._restart_event.is_set()
+            assert "redesign the UI" in store.read_current_task()
+
+    run(inner())
+
+
+def test_wait_for_restart_unblocks_on_exit():
+    """The runner thread parks in wait_for_restart(); quitting must free it."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._apply_ended("Session ended")
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            assert app.wait_for_restart() is False
 
     run(inner())
 
@@ -631,5 +707,62 @@ def test_q_does_nothing_while_running():
             assert app.is_running
             # 'q' is an ordinary character until the run ends.
             assert app.query_one("#prompt-input").value == "q"
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# The runner loop — a finished run can be continued
+# ---------------------------------------------------------------------------
+
+
+def test_runner_loop_restarts_on_do(tmp_path):
+    """End to end over the real threading handshake: the loop finishes, /do
+    wakes it, it runs again, and q lets the thread exit."""
+
+    async def inner():
+        import threading
+
+        from aimandshoot.cli import run_orchestrator_loop
+        from aimandshoot.state.plan_store import PlanStore
+
+        store = PlanStore(tmp_path)
+        store.initialise()
+
+        runs = []
+        run_gate = threading.Event()
+
+        class FakeOrch:
+            def __init__(self):
+                self.store = store
+
+            def run(self):
+                runs.append(store.read_current_task())
+                run_gate.set()
+
+        orch = FakeOrch()
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app.set_store(store)
+            t = threading.Thread(
+                target=run_orchestrator_loop, args=(orch, app), daemon=True
+            )
+            t.start()
+
+            run_gate.wait(timeout=5)  # first run completed
+            await pilot.pause()
+            assert app._ended is True
+
+            run_gate.clear()
+            app._handle_slash_command("/do redesign the UI", store)
+            assert run_gate.wait(timeout=5), "the loop never restarted"
+            assert "redesign the UI" in runs[-1]
+            assert len(runs) == 2
+
+            await pilot.pause()
+            await pilot.press("q")
+            await pilot.pause()
+            t.join(timeout=5)
+            assert not t.is_alive(), "runner thread outlived the app"
 
     run(inner())

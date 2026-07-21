@@ -218,6 +218,19 @@ def assemble_prompt(
     )
     if config.extra_constraints:
         constraints_raw = constraints_raw + "\n" + config.extra_constraints.strip()
+    # Standing rules from the human go in the *cached* constraints block, so
+    # they apply to every turn. Routed through the one-turn human_note they
+    # were forgotten immediately — a run installed the dependencies it had
+    # just been told not to use, one turn later.
+    user_constraints = store.read_constraints()
+    if user_constraints:
+        constraints_raw = (
+            constraints_raw
+            + "\n\nHARD CONSTRAINTS set by the human — these override the plan. "
+            "If a task conflicts with one, do not do the task: say so in your "
+            "outcome_summary <flag>.\n"
+            + user_constraints
+        )
 
     # Build project_context (stable — never changes within a session)
     total_phases = len(store.list_subplans()) or 1
@@ -372,12 +385,14 @@ def assemble_opus_replan_prompt(
     trigger: str,
     failure_history: Optional[list[str]] = None,
     config: Optional[AssemblerConfig] = None,
+    reason: str = "",
 ) -> AssembledPrompt:
     """
     Build a specialised prompt for Opus when it is called mid-project to replan.
 
     Includes the full master plan, all subplan statuses, the last N outcomes,
-    and the specific trigger (flag content, phase completion, or failure history).
+    the human's standing constraints and steering note, and the specific
+    trigger (flag content, phase completion, or failure history).
 
     Args:
         store:           An initialised PlanStore.
@@ -386,6 +401,10 @@ def assemble_opus_replan_prompt(
         failure_history: For retry_exhausted triggers, the list of previous
                          Sonnet attempt summaries for the failed task.
         config:          Optional budget overrides.
+        reason:          For 'human_replan', what the human asked for. Without
+                         it a human replan is indistinguishable from a builder
+                         that failed three times, and the architect rebuilds
+                         the plan it already had.
     """
     if config is None:
         config = AssemblerConfig()
@@ -407,6 +426,15 @@ def assemble_opus_replan_prompt(
     last_outcome_raw = store.read_last_outcome()
 
     trigger_section = f"**Trigger:** {trigger}\n"
+    if reason.strip():
+        # The human's own words lead — this is the whole point of the call.
+        trigger_section += (
+            f"\n**The human asked for this replan. Their instruction:**\n"
+            f"{reason.strip()}\n"
+            f"\nRewrite the plan so it satisfies that instruction, even if that "
+            f"means discarding phases or changing the stack. Do not preserve "
+            f"decisions it contradicts.\n"
+        )
     if failure_history:
         trigger_section += "\n**Previous attempt summaries:**\n"
         for i, attempt in enumerate(failure_history, 1):
@@ -420,12 +448,23 @@ def assemble_opus_replan_prompt(
     # Build as custom opus prompt
     role_header = _role_header("opus", turn) + f"\n\n**Replan trigger:** {trigger}"
 
+    constraints_raw = get_default_constraints(stack, role="architect")
+    user_constraints = store.read_constraints()
+    if user_constraints:
+        constraints_raw += (
+            "\n\nHARD CONSTRAINTS set by the human — the plan you write MUST "
+            "satisfy every one of these:\n" + user_constraints
+        )
+
     sections = {
         "master_plan": _truncate(master_plan_raw, config.budget_master_plan * 2)[0],
         "current_subplan": _truncate(subplans_combined, config.budget_subplan * 2)[0],
         "last_outcome": _truncate(last_outcome_raw, config.budget_last_outcome)[0],
         "current_task": trigger_section,
-        "constraints": get_default_constraints(stack, role="architect"),
+        "constraints": constraints_raw,
+        # A note written while the run was going is the human's most recent
+        # word on it; the replan prompt used not to read it at all.
+        "human_note": _truncate(store.read_human_note(), config.budget_human_note)[0],
     }
 
     prompt_text = _render_prompt(role_header, sections)
