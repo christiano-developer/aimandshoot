@@ -8,30 +8,32 @@ Two-pane workspace layout:
   │   every event of the session  │   status · plan    │
   │                               ├────────────────────┤
   │ menu bar (state / decisions)  │ session config     │
-  │ prompt (always active)        │   models · mode    │
+  │ prompt (only when text is     │   models · mode    │
+  │         actually wanted)      │                    │
   └───────────────────────────────┴────────────────────┘
 
 All user interaction flows through the TUI — no raw input() calls in
 background threads. The orchestrator thread calls wait_for_decision()
 which blocks until the user acts here.
 
-The prompt box is always active:
-  · plain text + Enter  → steering note for the next turn
-  · /commands           → /do /plan /skip /rollback /pause /help
-  · single keys         → when the box is EMPTY and a decision is
-                          pending: a r d t e p o (and ? for help any time)
+A decision point offers options, not a text field. Single keys act directly;
+the prompt box appears only for the modes that want a line of text, and
+closes again as soon as they are done:
 
-Decisions:  a approve · r reject (box switches to note mode) · e edit in
-$EDITOR (TUI suspends) · p pause · o replan (y/n confirm in the menu bar).
-Viewers: d diff pager · t test-output pager · ? help overlay.
-PgUp/PgDn scroll the transcript from anywhere.
+  a  approve                    A  approve + a note steering the next turn
+  r  reject — reason required   o  replan  — reason required
+  d  diffs   t  test output     e  edit in $EDITOR (TUI suspends)
+  p  pause   ?  help            /  open the box for a command or a note
+
+Escape closes the box and leaves the decision pending. PgUp/PgDn scroll the
+transcript from anywhere.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from rich.markup import escape
 from textual import events
@@ -53,27 +55,39 @@ def get_app() -> Optional["AimandshootApp"]:
 
 MENU_WAITING = (
     "  [bold cyan][a][/bold cyan] Approve  "
+    "[bold cyan][A][/bold cyan] Approve+note  "
     "[bold red][r][/bold red] Reject  "
     "[bold yellow][d][/bold yellow] Diff  "
     "[bold yellow][t][/bold yellow] Tests  "
     "[bold white][e][/bold white] Edit  "
     "[bold magenta][p][/bold magenta] Pause  "
     "[bold blue][o][/bold blue] Replan  "
-    "[dim][?] Help[/dim]"
+    "[dim]\\[/] Command  [?] Help[/dim]"
+)
+
+MENU_APPROVE_NOTE = (
+    "  [bold cyan]✓ approve + note[/bold cyan] — steers the next turn"
+    "  ·  Enter to send  ·  Escape to cancel"
 )
 
 MENU_REJECT = (
-    "  [bold red]✍ rejection note[/bold red] — Enter to send  ·  Escape to cancel"
+    "  [bold red]✍ why are you rejecting this?[/bold red] — a reason is required"
+    "  ·  Escape to cancel"
 )
 
 MENU_ENDED = (
-    "  [bold]run finished[/bold]  ·  [cyan]/do <task>[/cyan] continues"
+    "  [bold]run finished[/bold]  ·  [cyan]\\[/] then /do <task>[/cyan] continues"
     "  ·  PgUp/PgDn scrolls  ·  [bold cyan][q][/bold cyan] exit"
 )
 
 MENU_REPLAN = (
-    "  [bold blue]⟳ replan[/bold blue] — what should the architect do differently?"
-    "  ·  Enter to send  ·  Escape to cancel"
+    "  [bold blue]⟳ what should the architect do differently?[/bold blue]"
+    " — a reason is required  ·  Escape to cancel"
+)
+
+MENU_COMMAND = (
+    "  [bold]/command[/bold] — or plain text to steer the next turn"
+    "  ·  Enter to send  ·  Escape to close"
 )
 
 CONFIRM_ROLLBACK = (
@@ -82,37 +96,65 @@ CONFIRM_ROLLBACK = (
     "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
 )
 
-PROMPT_PLACEHOLDER = "steer the agent — text saves a note · /commands · [?] help"
+PROMPT_PLACEHOLDER = "/command · or plain text to steer the next turn"
+PROMPT_PLACEHOLDER_APPROVE = "note to steer the next turn"
 PROMPT_PLACEHOLDER_REJECT = "why are you rejecting this turn?"
-PROMPT_PLACEHOLDER_REPLAN = "what should the architect change? (blank replans anyway)"
+PROMPT_PLACEHOLDER_REPLAN = "what should the architect change?"
 
-# Input modes that capture a line of text for a pending decision, rather than
-# saving it as a steering note.
+
+class _CaptureMode(NamedTuple):
+    """A prompt-box mode that collects one line of text for a pending decision.
+
+    `required` is the point of the type: a rejection with no reason spends a
+    retry and tells the builder nothing, and a replan with no reason is what
+    made a human's "I want a different stack" arrive at the architect as "the
+    builder failed three times". An empty Enter is refused, not sent blank.
+    """
+
+    menu: str
+    placeholder: str
+    prefix: str
+    required: bool
+
+
 _CAPTURE_MODES = {
-    "reject": (MENU_REJECT, PROMPT_PLACEHOLDER_REJECT, "reject:"),
-    "replan": (MENU_REPLAN, PROMPT_PLACEHOLDER_REPLAN, "replan:"),
+    "approve_note": _CaptureMode(
+        MENU_APPROVE_NOTE, PROMPT_PLACEHOLDER_APPROVE, "approve:", True
+    ),
+    "reject": _CaptureMode(MENU_REJECT, PROMPT_PLACEHOLDER_REJECT, "reject:", True),
+    "replan": _CaptureMode(MENU_REPLAN, PROMPT_PLACEHOLDER_REPLAN, "replan:", True),
 }
+
+# Modes in which the prompt box is on screen at all. At rest a decision point
+# offers options, not a blinking text field.
+_TEXT_MODES = frozenset({"command", *_CAPTURE_MODES})
 
 HELP_MARKUP = "\n".join(
     [
-        "[bold]The prompt box (always active)[/bold]",
-        "",
-        "  Plain text + Enter — saved as a steering note for the [bold]next[/bold] "
-        "prompt only.",
-        "  For a rule that must hold every turn, use [cyan]/constraint[/cyan].",
-        "  Submit an empty note to clear a saved one.",
-        "  Escape clears what you typed (a saved note is kept).",
-        "",
-        "[bold]Decision keys (box empty, decision pending)[/bold]",
+        "[bold]Decision keys[/bold]",
         "",
         "  [bold cyan]a[/bold cyan]  approve this turn",
-        "  [bold red]r[/bold red]  reject — the box switches to rejection-note mode",
+        "  [bold cyan]A[/bold cyan]  approve [bold]and[/bold] attach a note — it "
+        "steers the next turn",
+        "  [bold red]r[/bold red]  reject — a reason is required",
         "  [bold yellow]d[/bold yellow]  view this turn's file diffs",
         "  [bold yellow]t[/bold yellow]  view test output",
         "  [bold white]e[/bold white]  open changed files in $EDITOR (TUI suspends)",
         "  [bold magenta]p[/bold magenta]  pause the session",
-        "  [bold blue]o[/bold blue]  force an architect replan — the box asks what "
-        "to change",
+        "  [bold blue]o[/bold blue]  force an architect replan — a reason is required",
+        "",
+        "[bold]The prompt box[/bold]",
+        "",
+        "  It is not always on screen: a decision point offers options, not a "
+        "text field.",
+        "  [cyan]/[/cyan] opens it for a command, or for plain text saved as a "
+        "steering note",
+        "  for the [bold]next[/bold] prompt only. A note attached with "
+        "[bold cyan]A[/bold cyan] does the same",
+        "  at the moment you have just read the diff.",
+        "  For a rule that must hold [bold]every[/bold] turn, use "
+        "[cyan]/constraint[/cyan].",
+        "  Escape closes the box; a pending decision stays pending.",
         "",
         "[bold]Slash commands[/bold]",
         "",
@@ -181,9 +223,18 @@ class PagerScreen(ModalScreen):
 
 
 class PromptInput(Input):
-    """The workspace prompt. Typing always works; when the box is empty and a
-    decision is pending, single keys act as decisions (see App._handle_hotkey).
-    PgUp/PgDn are always forwarded to the transcript."""
+    """The workspace prompt. On screen only while something wants a line of
+    text; while it is open, every key is text. PgUp/PgDn are always forwarded
+    to the transcript, and Escape closes the box.
+
+    `select_on_focus` is off: the box is opened programmatically, sometimes
+    pre-filled (`/` for a command), and the default select-all meant the first
+    keystroke wiped what it was opened with.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("select_on_focus", False)
+        super().__init__(**kwargs)
 
     def on_key(self, event: events.Key) -> None:
         app = self.app
@@ -231,26 +282,20 @@ class PromptInput(Input):
                         # keystroke too many into "✖ /do requires a task
                         # description".
                         self.value = ""
+                        app._close_prompt()
                         app._handle_slash_command(chosen, app._get_store())
                     event.prevent_default()
                     event.stop()
                 return
 
         if event.key == "escape":
-            if app._input_mode in _CAPTURE_MODES:
-                app._exit_reject_mode()
-            elif app._mode == "confirm":
+            # One meaning everywhere: close the box. A pending decision is
+            # still pending — cancelling the text is not answering the
+            # question, and the menu comes straight back to say so.
+            if app._mode == "confirm":
                 app._cancel_confirm()
-            elif self.value:
-                self.value = ""  # clear draft; a saved note is kept
             else:
-                app.set_focus(None)
-            event.prevent_default()
-            event.stop()
-            return
-
-        # Empty box → single-key decisions / viewers / confirm answers.
-        if not self.value and app._handle_hotkey(event.key, event.character):
+                app._close_prompt()
             event.prevent_default()
             event.stop()
 
@@ -268,6 +313,19 @@ class AimandshootApp(App):
 
     RichLog, Static, Input, OptionList, VerticalScroll {
         background: transparent;
+    }
+
+    /* Scrollbars are 2 cells wide by default, which reads as a widget
+       toolkit's furniture. One cell, dim, no gutter: a hairline that shows
+       position without taking space from the content. */
+    Screen, RichLog, Static, OptionList, VerticalScroll {
+        scrollbar-size: 1 1;
+        scrollbar-background: transparent;
+        scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
+        scrollbar-color: #3a3a3a;
+        scrollbar-color-hover: #555555;
+        scrollbar-color-active: #6a9955;
     }
 
     #workspace {
@@ -363,9 +421,9 @@ class AimandshootApp(App):
     """
 
     BINDINGS = []
-    # The prompt box is the workspace's single point of input — it intercepts
-    # decision hotkeys itself when empty, so focusing it at startup is safe.
-    AUTO_FOCUS = "#prompt-input"
+    # Nothing is focused at rest: the prompt box is hidden until a mode wants
+    # text, so keys reach App.on_key and act as decisions.
+    AUTO_FOCUS = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -381,10 +439,12 @@ class AimandshootApp(App):
         self._restart_event = threading.Event()
         self._restart_requested = False
         self._shutting_down = False
-        # UI modes: _mode ∈ {menu, confirm}; _input_mode ∈ {note, reject}.
+        # UI modes: _mode ∈ {menu, confirm}. _input_mode is "closed" whenever
+        # the prompt box is off screen, "command" when opened with /, or one
+        # of _CAPTURE_MODES when it is collecting text for a decision.
         self._mode: str = "menu"
         self._confirm_kind: str = "replan"
-        self._input_mode: str = "note"
+        self._input_mode: str = "closed"
         self._status_markup: str = "  [dim]Status:[/dim]  idle"
         self._plan_markup: str = "  [dim]No plan loaded yet.[/dim]"
         self._palette_matches: list = []  # commands currently shown in the palette
@@ -423,6 +483,7 @@ class AimandshootApp(App):
         self.query_one("#transcript", RichLog).border_title = "session"
         self.query_one("#state-panel", Static).border_title = "state"
         self.query_one("#config-panel", Static).border_title = "config"
+        self.query_one("#prompt-input", PromptInput).display = False
         self._render_config()
         # 1s heartbeat keeps the busy indicator's elapsed time ticking.
         self.set_interval(1.0, self._refresh_menu)
@@ -601,7 +662,9 @@ class AimandshootApp(App):
         if self._mode == "confirm":
             bar.update(CONFIRM_ROLLBACK)
         elif self._input_mode in _CAPTURE_MODES:
-            bar.update(_CAPTURE_MODES[self._input_mode][0])
+            bar.update(_CAPTURE_MODES[self._input_mode].menu)
+        elif self._input_mode == "command":
+            bar.update(MENU_COMMAND)
         elif self._ended:
             bar.update(MENU_ENDED)
         elif self._waiting:
@@ -610,7 +673,7 @@ class AimandshootApp(App):
             elapsed = int(time.monotonic() - self._busy_since)
             bar.update(
                 f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]  ·  "
-                f"[dim]type to steer · [?] help[/dim]"
+                f"[dim]\\[/] command · [?] help[/dim]"
             )
 
     # ------------------------------------------------------------------
@@ -635,8 +698,7 @@ class AimandshootApp(App):
         self._waiting = False
         self._decision = decision
         self._mode = "menu"
-        if self._input_mode in _CAPTURE_MODES:
-            self._exit_reject_mode(refresh=False)
+        self._close_prompt(refresh=False)
         self._refresh_menu()
         self._event.set()
 
@@ -652,25 +714,45 @@ class AimandshootApp(App):
             # The human is likely tabbed away — ring once when input is needed.
             self.bell()
 
-    def _enter_capture_mode(self, kind: str) -> None:
-        """Switch the prompt box to capturing a line of text for a decision."""
-        self._input_mode = kind
+    def _open_prompt(self, mode: str, value: str = "") -> None:
+        """Put the prompt box on screen in `mode` and focus it.
+
+        The box is off screen the rest of the time — a decision point offers
+        options, and a text field that is always there invites typing into a
+        moment that wants a choice.
+        """
+        self._input_mode = mode
+        prompt = self.query_one("#prompt-input", PromptInput)
+        prompt.display = True
+        prompt.value = value
+        prompt.placeholder = (
+            _CAPTURE_MODES[mode].placeholder
+            if mode in _CAPTURE_MODES
+            else PROMPT_PLACEHOLDER
+        )
+        prompt.focus()
+        prompt.action_end()
+        self._refresh_menu()
+
+    def _close_prompt(self, refresh: bool = True) -> None:
+        """Take the prompt box off screen. A pending decision stays pending."""
+        if self._input_mode == "closed":
+            return
+        self._input_mode = "closed"
         prompt = self.query_one("#prompt-input", PromptInput)
         prompt.value = ""
-        prompt.placeholder = _CAPTURE_MODES[kind][1]
-        prompt.focus()
-        self._refresh_menu()
+        prompt.display = False
+        self.query_one("#command-palette", OptionList).display = False
+        self.set_focus(None)
+        if refresh:
+            self._refresh_menu()
+
+    def _enter_capture_mode(self, kind: str) -> None:
+        """Switch the prompt box to capturing a line of text for a decision."""
+        self._open_prompt(kind)
 
     def _enter_reject_mode(self) -> None:
         self._enter_capture_mode("reject")
-
-    def _exit_reject_mode(self, refresh: bool = True) -> None:
-        self._input_mode = "note"
-        prompt = self.query_one("#prompt-input", PromptInput)
-        prompt.value = ""
-        prompt.placeholder = PROMPT_PLACEHOLDER
-        if refresh:
-            self._refresh_menu()
 
     def _enter_confirm(self, kind: str) -> None:
         self._mode = "confirm"
@@ -683,7 +765,7 @@ class AimandshootApp(App):
         self._refresh_menu()
 
     # ------------------------------------------------------------------
-    # Hotkey dispatch (box empty / focus elsewhere)
+    # Hotkey dispatch (prompt box closed, or focus elsewhere)
     # ------------------------------------------------------------------
 
     def _handle_hotkey(self, key: str, character: Optional[str] = None) -> bool:
@@ -704,6 +786,12 @@ class AimandshootApp(App):
                 return True
             return False
 
+        # `/` opens the box from any state — it is the only way in now that it
+        # is not permanently on screen.
+        if self._input_mode == "closed" and (key == "slash" or character == "/"):
+            self._open_prompt("command", "/")
+            return True
+
         if self._ended:
             # The run is over: the only meaningful key is the way out.
             if key == "q":
@@ -711,11 +799,16 @@ class AimandshootApp(App):
                 return True
             return False
 
-        if not self._waiting or self._input_mode in _CAPTURE_MODES:
+        if not self._waiting or self._input_mode != "closed":
             return False
 
         if key in ("a", "e", "p"):
             self._decide(key)
+            return True
+        if character == "A":
+            # Approve *and* steer. The note reaches the next turn, written at
+            # the one moment the human has just read the diff.
+            self._enter_capture_mode("approve_note")
             return True
         if key == "r":
             self._enter_reject_mode()
@@ -787,7 +880,7 @@ class AimandshootApp(App):
             return
         val = event.value
         palette = self.query_one("#command-palette", OptionList)
-        if val.startswith("/") and self._input_mode == "note":
+        if val.startswith("/") and self._input_mode == "command":
             palette.display = True
             palette.clear_options()
             self._palette_matches = [c for c in self._commands if c[0].startswith(val)]
@@ -804,15 +897,22 @@ class AimandshootApp(App):
             return
         text = event.value.strip()
 
-        if self._input_mode in _CAPTURE_MODES:
-            self._decide(f"{_CAPTURE_MODES[self._input_mode][2]}{text}")
+        mode = _CAPTURE_MODES.get(self._input_mode)
+        if mode is not None:
+            if mode.required and not text:
+                # Refused, not sent blank: an empty rejection spends a retry
+                # and tells the builder nothing, and an empty replan reaches
+                # the architect indistinguishable from a builder that failed.
+                self.transcript(f"  [yellow]✖ {escape(mode.placeholder)}[/yellow]")
+                return
+            self._decide(f"{mode.prefix}{text}")
             return
 
         if text.startswith("/"):
             # A command that needs an argument keeps what was typed, so the
             # user finishes the line instead of retyping the command.
             if self._handle_slash_command(text, self._get_store()) is not False:
-                event.input.clear()
+                self._close_prompt()
             return
 
         store = self._get_store()
@@ -824,7 +924,7 @@ class AimandshootApp(App):
         else:
             store.clear_human_note()
             self.transcript("  [dim]✎ note cleared[/dim]")
-        event.input.clear()
+        self._close_prompt()
 
     def _usage_hint(self, usage: str) -> bool:
         """Show a command's usage and report that the input should be kept.

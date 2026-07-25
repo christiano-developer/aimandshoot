@@ -48,6 +48,17 @@ def _make_summary(**overrides) -> TurnSummary:
     return TurnSummary(**defaults)
 
 
+async def _type(pilot, text: str) -> None:
+    """Type `text` into the prompt box, opening it if it is closed.
+
+    "/" is the opener now: the box is off screen until something wants text.
+    Pilot needs key *names*, so punctuation is mapped here.
+    """
+    names = {"/": "slash", " ": "space", "-": "minus", ".": "full_stop"}
+    for ch in text:
+        await pilot.press(names.get(ch, ch))
+
+
 class _Store:
     """Sentinel plan store recording note/command writes."""
 
@@ -107,8 +118,10 @@ def test_workspace_composes():
                 "#config-panel",
             ):
                 assert app.query_one(panel_id) is not None
-            # Prompt box owns focus from the start.
-            assert app.query_one("#prompt-input").has_focus
+            # The prompt box exists but is off screen: a decision point offers
+            # options, not a text field.
+            assert app.query_one("#prompt-input").display is False
+            assert app.focused is None
 
     run(inner())
 
@@ -132,16 +145,53 @@ def test_approve_edit_pause_keys_set_decision():
     run(inner())
 
 
-def test_typing_takes_precedence_over_hotkeys():
+def test_letters_are_decisions_while_the_box_is_closed():
+    """No box on screen, so a letter can only mean a decision. It used to be
+    ambiguous: the same keystroke was text or a decision depending on whether
+    the always-active box happened to be empty."""
+
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             app._waiting = True
-            # Box non-empty → letters are text, not decisions.
-            await pilot.press("x", "a", "p")
-            assert app.query_one("#prompt-input").value == "xap"
+            await pilot.press("x")           # not a decision key
             assert app._decision is None
-            assert not app._event.is_set()
+            assert app.query_one("#prompt-input").display is False
+            await pilot.press("a")
+            assert app._decision == "a"
+
+    run(inner())
+
+
+def test_slash_opens_the_box():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("slash")
+            prompt = app.query_one("#prompt-input")
+            assert prompt.display is True
+            assert prompt.value == "/"
+            assert app._input_mode == "command"
+            assert app._decision is None      # opening it decides nothing
+
+    run(inner())
+
+
+def test_escape_closes_the_box_and_leaves_the_decision_pending():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("slash")
+            await pilot.press("escape")
+            assert app.query_one("#prompt-input").display is False
+            assert app._input_mode == "closed"
+            assert app._waiting is True
+            assert app._decision is None
+            # …and the keys work again straight away.
+            await pilot.press("a")
+            assert app._decision == "a"
 
     run(inner())
 
@@ -170,12 +220,15 @@ def test_reject_flow_captures_note():
             app._waiting = True
             await pilot.press("r")
             assert app._input_mode == "reject"
+            assert app.query_one("#prompt-input").display is True
             bar = str(app.query_one("#menu-bar").render())
-            assert "rejection note" in bar
+            assert "why are you rejecting" in bar
             await pilot.press("b", "a", "d", "enter")
             assert app._decision == "reject:bad"
             assert app._event.is_set()
-            assert app._input_mode == "note"  # mode restored after deciding
+            # Box closes again once the decision is made.
+            assert app._input_mode == "closed"
+            assert app.query_one("#prompt-input").display is False
 
     run(inner())
 
@@ -188,7 +241,7 @@ def test_reject_escape_returns_to_menu_still_waiting():
             await pilot.press("r")
             await pilot.press("h", "m")
             await pilot.press("escape")
-            assert app._input_mode == "note"
+            assert app._input_mode == "closed"
             assert app._waiting is True
             assert app.query_one("#prompt-input").value == ""
             bar = str(app.query_one("#menu-bar").render())
@@ -214,7 +267,7 @@ def test_replan_asks_for_a_reason():
             await pilot.press("o")
             assert app._input_mode == "replan"
             bar = str(app.query_one("#menu-bar").render())
-            assert "replan" in bar.lower()
+            assert "architect" in bar.lower()
 
             prompt = app.query_one("#prompt-input")
             prompt.value = "plain html/css/js, no build step"
@@ -225,14 +278,33 @@ def test_replan_asks_for_a_reason():
     run(inner())
 
 
-def test_replan_with_empty_reason_still_replans():
+def test_replan_with_no_reason_is_refused():
+    """A reason is the whole point: without one the architect is told only
+    that the builder failed, and rebuilds the plan it already had."""
+
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             app._waiting = True
             await pilot.press("o")
             await pilot.press("enter")
-            assert app._decision == "replan:"
+            assert app._decision is None
+            assert app._waiting is True
+            assert app._input_mode == "replan"       # box stays open
+            assert app.query_one("#prompt-input").display is True
+
+    run(inner())
+
+
+def test_reject_with_no_reason_is_refused():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("r")
+            await pilot.press("enter")
+            assert app._decision is None
+            assert app._input_mode == "reject"
 
     run(inner())
 
@@ -244,7 +316,7 @@ def test_replan_reason_can_be_cancelled():
             app._waiting = True
             await pilot.press("o")
             await pilot.press("escape")
-            assert app._input_mode == "note"
+            assert app._input_mode == "closed"
             assert app._waiting is True
             assert app._decision is None
 
@@ -272,14 +344,22 @@ def test_typing_in_replan_mode_does_not_fire_hotkeys():
 
 
 def test_steering_note_saved_via_prompt():
+    """Plain text in the command box is still a steering note — the box just
+    has to be opened first."""
+
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
             store = _Store()
             app.set_store(store)
-            await pilot.press("u", "s", "e", "enter")
-            assert store.notes == ["use"]
-            assert app.query_one("#prompt-input").value == ""
+            await pilot.press("slash")
+            prompt = app.query_one("#prompt-input")
+            prompt.value = "use plain css"
+            await pilot.press("enter")
+            assert store.notes == ["use plain css"]
+            # …and the box closes behind it.
+            assert prompt.display is False
+            assert prompt.value == ""
 
     run(inner())
 
@@ -311,8 +391,7 @@ def test_slash_do_queues_the_task_without_touching_current_task():
         async with app.run_test() as pilot:
             store = _Store()
             app.set_store(store)
-            for ch in "/do fix":
-                await pilot.press("space" if ch == " " else ch)
+            await _type(pilot, "/do fix")
             await pilot.press("enter")
             assert store.human_tasks == ["fix"]
             assert store.tasks == []
@@ -330,8 +409,7 @@ def test_bare_command_keeps_its_text_for_the_argument():
         async with app.run_test() as pilot:
             store = _Store()
             app.set_store(store)
-            for ch in "/do ":
-                await pilot.press("space" if ch == " " else ch)
+            await _type(pilot, "/do ")
             await pilot.press("enter")
             assert store.human_tasks == []
             assert app.query_one("#prompt-input").value == "/do "
@@ -346,8 +424,7 @@ def test_slash_pause_resolves_decision():
             store = _Store()
             app.set_store(store)
             app._waiting = True
-            for ch in "/pause":
-                await pilot.press(ch)
+            await _type(pilot, "/pause")
             await pilot.press("enter")
             assert app._decision == "p"
             assert app._event.is_set()
@@ -372,8 +449,7 @@ def test_palette_completion_uses_filtered_matches():
         async with app.run_test() as pilot:
             # "/cons" filters to /constraint only; completing must not pick /do
             # (index 0 of the full list) — the filtered list is what shows.
-            for ch in "/cons":
-                await pilot.press("slash" if ch == "/" else ch)
+            await _type(pilot, "/cons")
             palette = app.query_one("#command-palette")
             assert palette.display
             palette.highlighted = 0
@@ -500,7 +576,9 @@ def test_menu_bar_shows_busy_then_menu():
 def test_menu_waiting_lists_keys():
     assert "[d]" in MENU_WAITING and "[t]" in MENU_WAITING and "[e]" in MENU_WAITING
     assert "[s]" not in MENU_WAITING  # sandbox key removed
-    assert "[n]" not in MENU_WAITING  # note key gone — the box is always active
+    # Both forms of approval are offered up front — the note is a decision the
+    # human makes at the diff, not something to remember a key for.
+    assert "[a]" in MENU_WAITING and "[A]" in MENU_WAITING
 
 
 def test_state_panel_merges_status_and_plan():
@@ -772,9 +850,10 @@ def test_q_does_nothing_while_running():
         async with app.run_test() as pilot:
             await pilot.press("q")
             await pilot.pause()
+            # 'q' only means "quit" once the run has ended; while it is live
+            # the key is simply ignored.
             assert app.is_running
-            # 'q' is an ordinary character until the run ends.
-            assert app.query_one("#prompt-input").value == "q"
+            assert app.query_one("#prompt-input").display is False
 
     run(inner())
 
@@ -844,3 +923,61 @@ def test_runner_loop_restarts_on_do(tmp_path):
             assert not t.is_alive(), "runner thread outlived the app"
 
     run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Approve + note — steering at the moment the diff has just been read
+# ---------------------------------------------------------------------------
+
+
+def test_approve_with_note_captures_and_approves():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("A")
+            assert app._input_mode == "approve_note"
+            assert app.query_one("#prompt-input").display is True
+            assert app._decision is None  # not approved until the note is sent
+
+            app.query_one("#prompt-input").value = "keep the CSS in one file"
+            await pilot.press("enter")
+            assert app._decision == "approve:keep the CSS in one file"
+            assert app._event.is_set()
+            assert app._input_mode == "closed"
+
+    run(inner())
+
+
+def test_approve_with_an_empty_note_is_refused():
+    """'Approve + note' with no note is just 'approve' — and `a` already does
+    that without a detour through the box."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("A")
+            await pilot.press("enter")
+            assert app._decision is None
+            assert app._input_mode == "approve_note"
+
+    run(inner())
+
+
+def test_plain_a_approves_without_opening_the_box():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("a")
+            assert app._decision == "a"
+            assert app.query_one("#prompt-input").display is False
+
+    run(inner())
+
+
+def test_scrollbars_are_one_cell():
+    """Textual's default is 2 cells, which reads as a widget toolkit's
+    furniture rather than a terminal tool."""
+    assert "scrollbar-size: 1 1;" in AimandshootApp.CSS

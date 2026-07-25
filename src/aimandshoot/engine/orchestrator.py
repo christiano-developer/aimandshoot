@@ -744,6 +744,15 @@ class Orchestrator:
                 turn, task_name, parsed,
                 tests_passed=tests_passed, decision="approve",
             )
+            if approval.approve_note:
+                # After finalising, never before: `_finalise_turn` clears the
+                # note the turn just consumed, so a note written earlier would
+                # be erased on its way out.
+                self.store.write_human_note(approval.approve_note)
+                self.dashboard.print(
+                    f"[green]✎ note for the next turn:[/green] "
+                    f"{approval.approve_note[:80]}"
+                )
             return True
 
         elif approval.decision == Decision.REJECT:

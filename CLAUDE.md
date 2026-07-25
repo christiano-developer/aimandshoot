@@ -286,6 +286,17 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   `_finalise_turn` ticking the plan's first open box: a task the human typed is not a task the plan
   described. A builder's `<subplan_update>` still merges, because that one is verified against the
   plan on disk.
+- **A decision point offers options, not a text field.** The prompt box is off screen unless a
+  mode wants a line of text: `A` (approve + note), `r`, `o`, or `/`. Every capture mode declares
+  `required` in `_CAPTURE_MODES`, and `r`/`o`/`A` all set it — an empty Enter is refused rather
+  than sent blank, because a rejection with no reason spends a retry and tells the builder
+  nothing, and a replan with no reason is precisely what made `human_replan` indistinguishable
+  from `retry_exhausted`. Escape closes the box and leaves the decision pending. An always-on box
+  also made every keystroke ambiguous — the same letter was text or a decision depending on
+  whether the box happened to be empty.
+- **An approve-note is written after `_finalise_turn`, never before.** `A` approves and attaches a
+  note for the next turn; `_finalise_turn` calls `clear_human_note()` to drop the note the
+  finished turn consumed, so a note written earlier is erased on its way out.
 - **A replan says who asked and why.** `Decision.REPLAN` passes `trigger="human_replan"` and the
   human's reason through `_escalate_to_opus(..., trigger=, reason=)` into
   `assemble_opus_replan_prompt`, which also reads the note and the standing constraints. It used to

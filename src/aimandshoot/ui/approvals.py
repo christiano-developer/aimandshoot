@@ -35,6 +35,9 @@ class ApprovalResult:
     # Why the human wants a replan. Without it the architect is only told the
     # builder failed, and rebuilds the plan it already had.
     replan_reason: Optional[str] = None
+    # Guidance attached while approving — it becomes the next turn's steering
+    # note. Written at the one moment the human has just read the diff.
+    approve_note: Optional[str] = None
 
 
 @dataclass
@@ -182,6 +185,10 @@ _KEY_MAP = {
 
 
 def _parse_decision(raw: str, file_diffs: list) -> ApprovalResult:
+    if raw.startswith("approve:"):
+        note = raw[8:].strip() or None
+        return ApprovalResult(decision=Decision.APPROVE, approve_note=note)
+
     if raw.startswith("reject:"):
         note = raw[7:].strip() or None
         return ApprovalResult(decision=Decision.REJECT, reject_note=note)

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from aimandshoot.engine.orchestrator import Orchestrator, OrchestratorConfig
+from aimandshoot.ui.approvals import ApprovalResult
 from aimandshoot.ui.dashboard import parse_plan_for_dashboard
 
 
@@ -258,11 +259,10 @@ class TestBuilderToolLoop:
         monkeypatch.setattr(
             orch_mod,
             "request_approval",
-            lambda summary, mode: SimpleNamespace(
-                decision=orch_mod.Decision.APPROVE,
-                reject_note=None,
-                edited_files=None,
-            ),
+            # A real ApprovalResult, not a SimpleNamespace: a hand-rolled
+            # stand-in silently drifts from the dataclass every time a field
+            # is added.
+            lambda summary, mode: ApprovalResult(decision=orch_mod.Decision.APPROVE),
         )
         return orch
 
@@ -577,11 +577,10 @@ class TestNoOpTurn:
         monkeypatch.setattr(
             orch_mod,
             "request_approval",
-            lambda summary, mode: SimpleNamespace(
-                decision=orch_mod.Decision.APPROVE,
-                reject_note=None,
-                edited_files=None,
-            ),
+            # A real ApprovalResult, not a SimpleNamespace: a hand-rolled
+            # stand-in silently drifts from the dataclass every time a field
+            # is added.
+            lambda summary, mode: ApprovalResult(decision=orch_mod.Decision.APPROVE),
         )
         return orch
 
@@ -1040,3 +1039,43 @@ class TestDashboardSeededFromSession:
         assert seen["opus_call_count"] == 5
         assert seen["turn"] == 7
         assert seen["session_cost"] == pytest.approx(0.42)
+
+
+class TestApproveNote:
+    """`A` approves and attaches a note in one action. The note has to reach
+    the *next* turn, which is delicate: `_finalise_turn` clears the note the
+    finished turn consumed, so anything written before it is erased."""
+
+    def _orch(self, tmp_path: Path, monkeypatch, note):
+        from aimandshoot.engine import orchestrator as orch_mod
+
+        orch = Orchestrator(
+            OrchestratorConfig(root=tmp_path, api_key="k", dashboard_enabled=False)
+        )
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] a\n- [ ] b\n")
+        orch.store.update_session(active_phase=1, status="idle")
+        orch.store.write_current_task("do a")
+        orch.store.write_human_note("the note this turn already consumed")
+        _FakeConvo.script = [_resp(text=_FINAL_XML)]
+        monkeypatch.setattr(orch_mod, "ModelConversation", _FakeConvo)
+        monkeypatch.setattr(
+            orch_mod,
+            "request_approval",
+            lambda summary, mode: ApprovalResult(
+                decision=orch_mod.Decision.APPROVE, approve_note=note
+            ),
+        )
+        return orch
+
+    def test_note_survives_the_turn_it_was_written_in(
+        self, tmp_path: Path, monkeypatch
+    ):
+        orch = self._orch(tmp_path, monkeypatch, "keep the CSS in one file")
+        assert orch._execute_turn() is True
+        assert orch.store.read_human_note() == "keep the CSS in one file"
+
+    def test_plain_approval_leaves_no_note_behind(self, tmp_path: Path, monkeypatch):
+        orch = self._orch(tmp_path, monkeypatch, None)
+        assert orch._execute_turn() is True
+        assert orch.store.read_human_note() == ""

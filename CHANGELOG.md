@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The prompt box appears only when text is actually wanted.** A decision point now offers
+  options, not a blinking text field. Single keys act directly; the box opens for
+  `A` (approve + note), `r`, `o` or `/`, and closes again as soon as it is done. Escape
+  closes it and leaves a pending decision pending. An always-on box also made every
+  keystroke ambiguous — the same letter was text or a decision depending on whether the
+  box happened to be empty.
+- **Approve comes in two forms.** `a` approves. `A` approves *and* attaches a note that
+  becomes the next turn's steering note — written at the one moment the human has just
+  read the diff and knows what to say.
+- **Reject and replan now require a reason.** An empty Enter is refused instead of sending
+  a blank one: a rejection with no reason spends a retry and tells the builder nothing, and
+  a replan with no reason is exactly what made a human's "I want a different stack" reach
+  the architect as "the builder failed three times".
+- **Scrollbars are one cell wide**, dim, and unobtrusive — Textual's default of two read as
+  a widget toolkit's furniture rather than a terminal tool.
+
 ### Fixed
 - **A task typed with `/do` while a turn is running is no longer destroyed.** `/do` wrote
   `plans/current_task.md` from the UI thread; the turn that was finishing then rewrote the
