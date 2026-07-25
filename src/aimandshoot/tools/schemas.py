@@ -101,7 +101,12 @@ BUILDER_TOOL_SCHEMAS: list[dict] = [
         "name": "run_bash",
         "description": (
             "Run a shell command in the project root (tests, build steps). "
-            "Destructive commands are blocked."
+            "DENY BY DEFAULT: only commands on the project's allowlist run — "
+            "everything else is refused, and the refusal names what is "
+            "allowed. Command chaining (&&, ;, |), $(...), backticks and "
+            "trailing & are refused outright, so send one plain command per "
+            "call. Commands may not touch secrets, the plans/ directory, or "
+            "anything outside the project root."
         ),
         "input_schema": {
             "type": "object",
@@ -115,3 +120,28 @@ BUILDER_TOOL_SCHEMAS: list[dict] = [
         },
     },
 ]
+
+
+def builder_tool_schemas(bash_allow: list[str] | None = None) -> list[dict]:
+    """Return the tool declarations with the session's shell policy inlined.
+
+    The allowlist belongs in the description, not only in the refusal: a model
+    that discovers the policy by being refused has already spent a tool call
+    and, in the worst case, a retry. Telling it up front costs a few dozen
+    tokens per turn.
+    """
+    from .run_bash import DEFAULT_BASH_ALLOW
+
+    allow = DEFAULT_BASH_ALLOW if bash_allow is None else bash_allow
+    schemas = [dict(s) for s in BUILDER_TOOL_SCHEMAS]
+    for schema in schemas:
+        if schema["name"] != "run_bash":
+            continue
+        if allow:
+            schema["description"] += " Allowed: " + ", ".join(sorted(allow)) + "."
+        else:
+            schema["description"] = (
+                "UNAVAILABLE — shell commands are disabled for this project. "
+                "Do not call this tool."
+            )
+    return schemas

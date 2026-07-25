@@ -107,6 +107,10 @@ class ToolConfig:
     snapshot_fn:   Callable(turn, path) -> None, called before every write.
                    Injected by the orchestrator. No-op if None.
     turn:          Current turn number, used for snapshot naming.
+    bash_allow:    Shell commands the builder may run. Deny by default, so
+                   unlike `whitelist` an explicitly empty list means "no
+                   shell at all", not "anything goes". None (the default)
+                   means "unspecified" and takes DEFAULT_BASH_ALLOW.
     """
 
     root: Path
@@ -117,6 +121,16 @@ class ToolConfig:
     sandbox: bool = False
     snapshot_fn: Optional[object] = None  # callable(turn: int, path: Path) -> None
     turn: int = 0
+    bash_allow: Optional[list[str]] = None
+
+    def __post_init__(self) -> None:
+        # A ToolConfig built without an explicit policy (tests, ad-hoc callers)
+        # gets the default allowlist rather than a shell that can do anything.
+        # `[]` is left alone — that is a deliberate "no shell".
+        if self.bash_allow is None:
+            from .run_bash import DEFAULT_BASH_ALLOW
+
+            self.bash_allow = list(DEFAULT_BASH_ALLOW)
 
 
 # ---------------------------------------------------------------------------

@@ -1079,3 +1079,45 @@ class TestApproveNote:
         orch = self._orch(tmp_path, monkeypatch, None)
         assert orch._execute_turn() is True
         assert orch.store.read_human_note() == ""
+
+
+class TestBashIsAudited:
+    """`audit.jsonl` recorded file writes, turns, rollbacks and human
+    commands — but not a single shell command. The one tool that can do
+    anything left only a transcript line, which is why the browser launch was
+    caught by someone happening to watch the screen at the time."""
+
+    def _orch_and_call(self, tmp_path: Path, command: str):
+        orch = Orchestrator(
+            OrchestratorConfig(root=tmp_path, api_key="k", dashboard_enabled=False)
+        )
+        orch.store.initialise()
+        tc = SimpleNamespace(id="t1", name="run_bash", input={"command": command})
+        orch._run_builder_tool(tc, orch._make_tool_config(3), turn=3, file_diffs=[])
+        return orch.store.read_audit(event_type="run_bash")
+
+    def test_an_allowed_command_is_recorded(self, tmp_path: Path):
+        events = self._orch_and_call(tmp_path, "echo hello")
+        assert len(events) == 1
+        assert events[0]["command"] == "echo hello"
+        assert events[0]["verdict"] == "ok"
+        assert events[0]["turn"] == 3
+
+    def test_a_refused_command_is_recorded_too(self, tmp_path: Path):
+        """The refusals are the interesting half of the trail."""
+        events = self._orch_and_call(tmp_path, 'open -a "Google Chrome" index.html')
+        assert len(events) == 1
+        assert events[0]["verdict"] == "refused"
+
+    def test_the_refusal_reaches_the_model_as_an_error(self, tmp_path: Path):
+        orch = Orchestrator(
+            OrchestratorConfig(root=tmp_path, api_key="k", dashboard_enabled=False)
+        )
+        orch.store.initialise()
+        tc = SimpleNamespace(
+            id="t1", name="run_bash", input={"command": "npm install left-pad"}
+        )
+        msg = orch._run_builder_tool(tc, orch._make_tool_config(1), 1, [])
+        assert msg.is_error
+        # It is told what it may use instead, so it can recover in this turn.
+        assert "Allowed:" in msg.output

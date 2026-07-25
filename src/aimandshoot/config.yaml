@@ -38,5 +38,24 @@ whitelist: [] # empty = allow all paths (add dirs to restrict)
 max_file_bytes: 1000000 # 1MB — writes above this require confirmation
 max_retries: 3 # escalate to Opus after this many failures
 
+# Shell policy — DENY BY DEFAULT. A command runs only when every segment of it
+# starts with an entry below; anything else is refused and the reason is fed
+# back to the builder, which corrects itself within the turn.
+#
+# Note the inverted convention: unlike `whitelist`, `bash_allow: []` means
+# "no shell at all", and commenting the key out takes the built-in default
+# (test/build runners + read-only inspection — see tools/run_bash.py).
+# Secrets, the plan store and paths outside the project are refused even for
+# allowed commands, and `$(…)`, backticks and `&` are never permitted.
+#
+# This bounds blast radius; it is not a sandbox. `npm test` still runs
+# whatever package.json says.
+#
+# bash_allow:
+#   - "npm test"
+#   - "npm run"
+#   - "pytest"
+#   - "git status"
+
 # Dashboard
 dashboard_enabled: true

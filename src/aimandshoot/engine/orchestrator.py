@@ -74,7 +74,7 @@ from ..tools.base import ToolConfig
 from ..tools.list_files import list_files
 from ..tools.read_file import read_file
 from ..tools.run_bash import run_bash
-from ..tools.schemas import BUILDER_TOOL_SCHEMAS
+from ..tools.schemas import builder_tool_schemas
 from ..tools.str_replace import str_replace
 from ..tools.write_file import write_file
 
@@ -166,6 +166,7 @@ class OrchestratorConfig:
         builder_model: str = SONNET,
         effort: str = "medium",
         context_depth: int = 1,
+        bash_allow: Optional[list] = None,
     ):
         self.root = Path(root)
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -191,6 +192,9 @@ class OrchestratorConfig:
         # engine reads them fresh each turn, so changes apply next turn).
         self.effort = effort
         self.context_depth = context_depth
+        # Shell policy. None = unspecified (take the built-in allowlist); an
+        # explicit [] disables the shell. Deny by default either way.
+        self.bash_allow = bash_allow
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +574,7 @@ class Orchestrator:
         file_diffs: list = []
         try:
             router_cfg = self._router_config()
-            router_cfg.tools = BUILDER_TOOL_SCHEMAS
+            router_cfg.tools = builder_tool_schemas(self.config.bash_allow)
             convo = ModelConversation(
                 self.config.builder_model,
                 config=router_cfg,
@@ -910,6 +914,7 @@ class Orchestrator:
             protected=session.get("protected", []),
             sandbox=self.config.sandbox,
             max_file_bytes=self.config.max_file_bytes,
+            bash_allow=self.config.bash_allow,
             snapshot_fn=lambda t, p: self.store.snapshot_file(t, p),
             turn=turn,
         )
@@ -965,8 +970,27 @@ class Orchestrator:
 
         if name == "run_bash":
             command = str(args.get("command", "") or "")
-            self.dashboard.print(f"[dim]run_bash: {command[:80]}[/dim]")
             res = run_bash(command, tool_cfg)
+            # Every command goes into the append-only trail, allowed or not.
+            # A transcript line scrolls away; "what did it actually run" has
+            # to be answerable after the fact — that is how the browser launch
+            # was caught, and only because someone was watching at the time.
+            self.store.append_audit(
+                "run_bash",
+                {
+                    "turn": turn,
+                    "command": command,
+                    "verdict": "refused" if res.blocked else ("ok" if res.ok else "failed"),
+                    "exit_code": res.metadata.get("exit_code"),
+                },
+            )
+            if res.blocked:
+                log.warning("run_bash refused: %s — %s", command, res.error)
+                self.dashboard.print(
+                    f"[red]run_bash refused:[/red] {command[:70]}"
+                )
+            else:
+                self.dashboard.print(f"[dim]run_bash: {command[:80]}[/dim]")
             tail = (res.output or "")[-self._TOOL_OUTPUT_TAIL:]
             if res.ok:
                 return ToolResultMessage(tc.id, name, tail or "(no output)")

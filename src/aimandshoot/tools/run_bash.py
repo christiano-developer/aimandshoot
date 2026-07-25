@@ -1,26 +1,54 @@
 """
-tools/run_bash.py — Execute a shell command in the project root.
+tools/run_bash.py — Execute a shell command in the project root, under policy.
 
-Safety constraints:
-  - Commands run with cwd=project_root, never outside it
-  - Hard timeout (default 30s) kills runaway processes
-  - Sandbox mode prints what would run without executing
-  - Dangerous destructive commands are unconditionally blocked
-  - stdout + stderr are both captured and returned
-  - Non-zero exit codes set ok=False
+**Deny by default.** A command runs only when every segment of it matches an
+entry in `config.bash_allow`; anything else is refused and the refusal — which
+names the allowed commands — goes back to the model, which corrects itself
+mid-turn the same way a rejected `str_replace` does.
 
-The DANGEROUS_PATTERNS blocklist prevents the most common classes of
-catastrophic commands (disk wipe, fork bombs, piped arbitrary execution).
-This is a defence-in-depth measure — the human approval gate remains the
-primary safety mechanism, especially in manual approval mode.
+This exists because approval mode gates the *turn*, not the tool calls inside
+it: by the time the human sees Approve/Reject, every command has already run.
+A live run launched the user's browser (`open -a "Google Chrome"`) that way,
+with manual approval set, and the old blocklist — 14 regexes aimed at disk
+wipes and fork bombs — had no opinion about it.
+
+Four layers, in order:
+  1. Shell-construct rejection: `$(…)`, backticks, `&` backgrounding. Neither
+     the allowlist nor the timeout can reason about them (a backgrounded
+     process outlives the timeout — that is how the browser survived).
+  2. The dangerous-pattern blocklist, kept as a backstop.
+  3. The allowlist, applied per segment — `shell=True` means `npm test && cat
+     .env` starts with an allowed prefix, so prefix-matching the whole string
+     is decoration.
+  4. The file guards: path-shaped tokens go through the same root/secret/
+     blacklist checks the file tools use, so `cat .env.aas` and
+     `echo > plans/master_plan.md` are refused even though `cat` and `echo`
+     are allowlisted.
+
+Also: commands run with cwd=project_root, a hard timeout kills runaway
+processes, sandbox mode reports without executing, and stdout+stderr are
+captured.
+
+**What this is not.** An allowlist over command prefixes stops casual
+out-of-scope actions. It cannot stop a determined bypass through an
+allowlisted entry point — `npm test` runs whatever `package.json` says. This
+reduces blast radius; it is not a sandbox.
 """
 
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
+from pathlib import Path
+from typing import Optional
 
-from .base import ToolConfig, ToolResult
+from .base import (
+    ToolConfig,
+    ToolResult,
+    _matches_never_write,
+    resolve,
+)
 
 DEFAULT_TIMEOUT = 30  # seconds
 
@@ -44,11 +72,46 @@ _DANGEROUS_PATTERNS: list[str] = [
     r"eval\s+\$\(",                                # eval $(...)
     r"shred\s+",                                   # shred — irreversible wipe
     r">\s*/etc/",                                  # redirect into /etc/
+    r"\bfind\b.*-(exec|execdir|ok|okdir)\b",       # find -exec runs anything
 ]
 
 _COMPILED_DANGEROUS = [
     re.compile(p, re.IGNORECASE) for p in _DANGEROUS_PATTERNS
 ]
+
+# ---------------------------------------------------------------------------
+# Default allowlist — commands a build/test loop actually needs.
+# Extend it per project with `bash_allow` in config.yaml.
+# ---------------------------------------------------------------------------
+
+DEFAULT_BASH_ALLOW: list[str] = [
+    # test + build runners
+    "npm test", "npm run", "pnpm test", "pnpm run", "yarn test", "yarn run",
+    "pytest", "python -m pytest", "python -m unittest",
+    "go test", "go build", "go vet",
+    "cargo test", "cargo build", "cargo check",
+    "make",
+    "bundle exec rspec",
+    # read-only inspection
+    "git status", "git diff", "git log", "git rev-parse", "git branch",
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree",
+    "pwd", "echo", "which", "stat", "file", "diff",
+    "node --version", "npm --version", "python --version", "python3 --version",
+]
+
+# Constructs the allowlist cannot reason about, so they are refused outright.
+_SHELL_CONSTRUCTS: list[tuple[str, str]] = [
+    ("$(", "command substitution `$(…)`"),
+    ("`", "command substitution with backticks"),
+    ("${", "shell parameter expansion `${…}`"),
+]
+
+# Splits a command into the segments an allowlist has to check individually.
+_SEGMENT_SPLIT = re.compile(r"\s*(?:\|\||&&|;|\||\n)\s*")
+
+# A trailing `&` backgrounds the process, which then outlives the timeout —
+# `open -a "Google Chrome" &` is precisely the failure this module exists for.
+_BACKGROUNDING = re.compile(r"&\s*$|&\s*(?=[^&])")
 
 
 def _is_dangerous(command: str) -> str | None:
@@ -63,6 +126,138 @@ def _is_dangerous(command: str) -> str | None:
                 "If this command is intentional, run it manually."
             )
     return None
+
+
+def _normalise(segment: str) -> str:
+    """Collapse whitespace so `npm   test` matches the entry `npm test`."""
+    return " ".join(segment.split())
+
+
+def _segments(command: str) -> list[str]:
+    """Split a command on the operators that chain separate commands.
+
+    Every one of these starts a new command that the allowlist has to judge on
+    its own merits: `npm test && cat .env.aas` passes any check that only
+    looks at the start of the string.
+    """
+    return [s for s in (_normalise(p) for p in _SEGMENT_SPLIT.split(command)) if s]
+
+
+def _allowed_by(segment: str, allow: list[str]) -> bool:
+    """True when `segment` starts with an allowlist entry on a token boundary.
+
+    The boundary matters: `npm test` must not admit `npm testament`, and `ls`
+    must not admit `lsof`.
+    """
+    for entry in allow:
+        entry = _normalise(entry)
+        if not entry:
+            continue
+        if segment == entry or segment.startswith(entry + " "):
+            return True
+    return False
+
+
+def _policy_check(command: str, config: ToolConfig) -> Optional[str]:
+    """Judge a command against the session's shell policy.
+
+    Returns None to allow, or the reason to refuse. The reason is written for
+    the model: it says what was wrong and what it may use instead, so the turn
+    can recover instead of failing.
+    """
+    allow = config.bash_allow
+    if not allow:
+        # An explicitly empty allowlist means "no shell at all", not
+        # "anything goes" — the opposite convention to `whitelist`, and the
+        # only safe reading of an empty deny-by-default policy.
+        return (
+            "Shell commands are disabled for this project "
+            "(bash_allow is empty in config.yaml)."
+        )
+
+    for token, label in _SHELL_CONSTRUCTS:
+        if token in command:
+            return (
+                f"Command refused — {label} is not permitted, because policy "
+                f"cannot tell what it would run. Use a single plain command."
+            )
+
+    if _BACKGROUNDING.search(command):
+        return (
+            "Command refused — backgrounding with `&` is not permitted: the "
+            "process would outlive the turn and its timeout."
+        )
+
+    for segment in _segments(command):
+        if not _allowed_by(segment, allow):
+            return (
+                f"Command refused by policy — '{segment}' is not an allowed "
+                f"command.\nAllowed: {', '.join(sorted(allow))}.\n"
+                f"Add an entry to `bash_allow` in config.yaml to permit more."
+            )
+        guard = _path_guard(segment, config)
+        if guard:
+            return guard
+
+    return None
+
+
+def _path_guard(segment: str, config: ToolConfig) -> Optional[str]:
+    """Apply the file tools' path rules to a command's arguments.
+
+    `cat` and `echo` are ordinary build-loop commands and belong on the
+    allowlist — but `cat .env.aas` printed a real API key, and
+    `echo x > plans/master_plan.md` overwrote the plan store, both of which
+    the file tools refuse. A guard that only covers four of the five tools is
+    not a guard.
+    """
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        # Unbalanced quotes — the shell would fail anyway, and an unparseable
+        # command is one whose paths cannot be checked.
+        return "Command refused — unbalanced quotes."
+
+    for token in tokens:
+        if token.startswith("-") or not _looks_like_path(token):
+            continue
+        target = resolve(config, token)
+        if _matches_never_write(Path(token).name) or _matches_never_write(target.name):
+            return (
+                f"Command refused — '{token}' matches a secret file pattern. "
+                "Secrets are never readable or writable by tools."
+            )
+        try:
+            rel = str(target.relative_to(config.root.resolve()))
+        except ValueError:
+            return (
+                f"Command refused — '{token}' resolves outside the project "
+                "root. Commands may only touch files inside the project."
+            )
+        for blocked in config.blacklist:
+            if rel.startswith(blocked.rstrip("/")):
+                return (
+                    f"Command refused — '{token}' is in the blacklist "
+                    f"('{blocked}'): the plan store and agent logs are "
+                    "read-only for tools."
+                )
+        for protected in config.protected:
+            if rel.startswith(protected.rstrip("/")):
+                return f"Command refused — '{token}' is a protected path."
+    return None
+
+
+def _looks_like_path(token: str) -> bool:
+    """Whether a token is worth path-checking.
+
+    Deliberately generous — a false positive costs one refused command with a
+    clear reason, a false negative costs a leaked secret.
+    """
+    if token.startswith(("/", "./", "../", "~")):
+        return True
+    if "/" in token:
+        return True
+    return token.startswith(".") or "." in token
 
 
 def run_bash(
@@ -80,8 +275,8 @@ def run_bash(
 
     Returns:
         ToolResult with ok=True and output=stdout+stderr on success (exit 0).
-        ToolResult with ok=False if the command is dangerous, times out,
-        fails to launch, or exits with a non-zero code.
+        ToolResult with ok=False if the command is refused by policy, is
+        dangerous, times out, fails to launch, or exits with a non-zero code.
     """
     if not command or not command.strip():
         return ToolResult(ok=False, error="Empty command.")
@@ -90,6 +285,12 @@ def run_bash(
     danger = _is_dangerous(command)
     if danger:
         return ToolResult(ok=False, error=danger, blocked=True)
+
+    # Policy check — deny by default. Also applied in sandbox mode: a dry run
+    # that reports "would run" for a command the policy forbids is a lie.
+    refusal = _policy_check(command, config)
+    if refusal:
+        return ToolResult(ok=False, error=refusal, blocked=True)
 
     # Sandbox — report without executing
     if config.sandbox:

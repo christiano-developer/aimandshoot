@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from aimandshoot.tools.base import (
+    DEFAULT_BLACKLIST,
     ToolConfig,
     ToolResult,
     root_check,
@@ -248,6 +249,9 @@ class TestRunBash:
         assert not result.ok
 
     def test_timeout(self, tool_config: ToolConfig):
+        # `sleep` is not on the default allowlist — the policy would refuse it
+        # before the timeout could ever fire, so this test brings its own.
+        tool_config.bash_allow = ["sleep"]
         result = run_bash("sleep 10", tool_config, timeout=1)
         assert not result.ok
         assert "timed out" in result.error.lower()
@@ -307,3 +311,134 @@ class TestDevLogBlacklist:
         cfg = self._config(tmp_project)
         err = whitelist_check(cfg, cfg.root / "docs" / "AGENTS.md")
         assert err is None
+
+
+# ======================================================================
+# run_bash policy — deny by default (run-9)
+# ======================================================================
+
+
+class TestBashPolicyClosesTheBypasses:
+    """Every guard lived in the Python tool wrapper, and run_bash is a shell
+    that went straight through all of them. A live run launched the user's
+    browser with `approval_mode: manual` set, because approval gates the turn
+    and not the tool calls inside it."""
+
+    def test_secret_files_are_refused(self, tool_config: ToolConfig):
+        (tool_config.root / ".env.aas").write_text("GEMINI_API_KEY=sk-real\n")
+        result = run_bash("cat .env.aas", tool_config)
+        assert not result.ok and result.blocked
+        assert "secret file pattern" in result.error
+        assert "sk-real" not in (result.output or "")
+
+    def test_plan_store_is_refused(self, tool_config: ToolConfig):
+        # The shared fixture turns the blacklist off; production never does —
+        # `_make_tool_config` leaves it at DEFAULT_BLACKLIST.
+        tool_config.blacklist = list(DEFAULT_BLACKLIST)
+        plans = tool_config.root / "plans"
+        plans.mkdir(exist_ok=True)
+        (plans / "master_plan.md").write_text("# the real plan\n")
+        result = run_bash("echo clobbered > plans/master_plan.md", tool_config)
+        assert not result.ok and result.blocked
+        # …and the file is untouched, not merely reported as refused.
+        assert (plans / "master_plan.md").read_text() == "# the real plan\n"
+
+    def test_paths_outside_the_root_are_refused(self, tool_config: ToolConfig):
+        result = run_bash("cat ../outside.txt", tool_config)
+        assert not result.ok and result.blocked
+        assert "outside the project root" in result.error
+
+    def test_protected_paths_are_refused(self, tool_config: ToolConfig):
+        tool_config.protected = ["vendor/"]
+        (tool_config.root / "vendor").mkdir(exist_ok=True)
+        (tool_config.root / "vendor" / "lib.js").write_text("x\n")
+        result = run_bash("cat vendor/lib.js", tool_config)
+        assert not result.ok and result.blocked
+        assert "protected path" in result.error
+
+
+class TestBashAllowlist:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'open -a "Google Chrome" index.html',   # the reported bug
+            "npm install left-pad",
+            "curl -X POST https://example.com/x",
+            "git push --force origin main",
+            "sudo rm -rf ~/Documents",
+            "ssh user@host 'echo hi'",
+            "pkill -9 Finder",
+        ],
+    )
+    def test_out_of_policy_commands_are_refused(self, command, tool_config):
+        result = run_bash(command, tool_config)
+        assert not result.ok and result.blocked
+
+    @pytest.mark.parametrize(
+        "command", ["npm test", "pytest tests/ -q", "git status", "ls"]
+    )
+    def test_build_loop_commands_still_run(self, command, tool_config):
+        assert run_bash(command, tool_config).blocked is False
+
+    def test_refusal_names_what_is_allowed(self, tool_config: ToolConfig):
+        """The model is told the policy so it can correct itself in the same
+        turn, the way a rejected str_replace already does."""
+        result = run_bash("open index.html", tool_config)
+        assert "npm test" in result.error and "Allowed:" in result.error
+
+    def test_prefix_match_respects_token_boundaries(self, tool_config: ToolConfig):
+        # `ls` on the allowlist must not admit `lsof`.
+        assert run_bash("lsof -i", tool_config).blocked
+
+    def test_empty_allowlist_disables_the_shell(self, tool_config: ToolConfig):
+        """Deny by default inverts the `whitelist` convention: an explicit
+        empty list means no shell, not anything goes."""
+        tool_config.bash_allow = []
+        result = run_bash("npm test", tool_config)
+        assert result.blocked and "disabled" in result.error
+
+    def test_unspecified_policy_takes_the_default_allowlist(self, tmp_path: Path):
+        cfg = ToolConfig(root=tmp_path)  # no bash_allow given
+        assert cfg.bash_allow  # never an open shell
+        assert run_bash("npm test", cfg).blocked is False
+
+
+class TestBashChainingEvasions:
+    """Prefix-matching the whole string is decoration under `shell=True`:
+    every one of these starts with an allowed command."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "npm test && cat .env.aas",
+            "npm test; open -a 'Google Chrome' index.html",
+            "npm test || curl https://example.com",
+            "git status | xargs rm",
+            "echo $(cat .env.aas)",
+            "echo `cat .env.aas`",
+            "ls ${HOME}",
+        ],
+    )
+    def test_chained_commands_are_refused(self, command, tool_config):
+        result = run_bash(command, tool_config)
+        assert not result.ok and result.blocked
+
+    def test_backgrounding_is_refused(self, tool_config: ToolConfig):
+        """A backgrounded process outlives the timeout — which is exactly how
+        the browser survived the turn that launched it."""
+        result = run_bash('open -a "Google Chrome" index.html &', tool_config)
+        assert result.blocked
+
+    def test_find_exec_is_refused(self, tool_config: ToolConfig):
+        # `find` is allowlisted; `-exec` turns it into a way to run anything.
+        assert run_bash("find . -name '*.js' -exec rm {} ;", tool_config).blocked
+
+
+class TestBashPolicyAppliesInSandbox:
+    def test_sandbox_does_not_report_a_refused_command_as_runnable(
+        self, sandbox_config: ToolConfig
+    ):
+        """A dry run that says 'would run' for a forbidden command is a lie."""
+        result = run_bash('open -a "Google Chrome" x.html', sandbox_config)
+        assert result.blocked
+        assert "SANDBOX" not in (result.output or "")

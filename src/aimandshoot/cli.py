@@ -135,6 +135,9 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         builder_model=builder_model,
         effort=str(raw.get("effort", "medium")),
         context_depth=int(raw.get("context_depth", 1)),
+        # Absent key → None → the built-in allowlist. An explicit `[]` in
+        # config.yaml is honoured as "no shell".
+        bash_allow=raw.get("bash_allow"),
     )
 
 

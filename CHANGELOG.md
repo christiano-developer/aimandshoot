@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`run_bash` is now deny-by-default.** A live run executed
+  `open -a "Google Chrome" index.html` with `approval_mode: manual` set, because approval
+  gates the *turn*, not the tool calls inside it — by the time the human sees Approve/Reject
+  every command has already run. The only check was a 14-entry denylist aimed at disk wipes
+  and fork bombs, which had no opinion about launching a browser, `npm install`,
+  `git push --force`, `curl`, or `sudo rm -rf ~/Documents`. Commands now run only if they
+  match `bash_allow` (new `config.yaml` key; sensible built-in default of test/build runners
+  and read-only inspection). A refusal names the allowed commands and goes back to the model,
+  which corrects itself within the turn.
+- **`run_bash` no longer bypasses the file guards.** Every other safety invariant lived in the
+  Python tool wrapper, and a shell went straight through all of them: `cat .env.aas` printed a
+  real API key, `echo x > plans/master_plan.md` overwrote the plan store, and
+  `cat ../outside.txt` read outside the project — all three blocked for `read_file`/`write_file`.
+  Path arguments now go through the same root/secret/blacklist/protected checks.
+- **Command chaining can no longer smuggle a command past the allowlist.** Under `shell=True`,
+  `npm test && cat .env.aas` starts with an allowed prefix, so commands are split on
+  `; && || |` and each segment checked on its own; `$(…)`, backticks and trailing `&` are
+  refused outright. Backgrounding mattered on its own — a `&`-detached process outlives the
+  timeout, which is how the browser survived its turn.
+- **Every shell command is audited.** `audit.jsonl` gains a `run_bash` event with the command,
+  verdict and exit code. Refusals are recorded too. Previously the only trace was a transcript
+  line that scrolled away.
+- **The tool description no longer overstates the guarantee.** It claimed "Destructive commands
+  are blocked", inviting the model to assume a sandbox; it now states the policy and lists the
+  allowed commands, so the model doesn't spend a call discovering them.
+
+  These bound blast radius; they are not a sandbox. `npm test` still runs whatever
+  `package.json` says.
+
 ### Changed
 - **The prompt box appears only when text is actually wanted.** A decision point now offers
   options, not a blinking text field. Single keys act directly; the box opens for

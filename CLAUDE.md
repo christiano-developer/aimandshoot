@@ -247,8 +247,20 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
 - **Reads** (`read_file`) pass `root_check()` — no path traversal outside the project root, no secret files.
 - **Plan files** (`plans/`, `.aimandshoot/`) and the agent-maintained dev logs (root `AGENTS.md`,
   `AI_LOG.md`) are blacklisted from model writes — the agent cannot edit its own state store.
-- **run_bash** rejects `_DANGEROUS_PATTERNS` (`rm -rf /`, fork bombs, `curl | bash`, `dd if=`, `mkfs.*`) in
-  **all** modes, including auto-approval.
+- **run_bash is deny-by-default, and is not exempt from the file guards.** A command runs only if
+  every segment matches `config.bash_allow` (`DEFAULT_BASH_ALLOW` when unset; an explicit `[]`
+  means *no shell* — the inverse of `whitelist`'s convention). Segments matter because
+  `shell=True` makes whole-string prefix matching decoration: `npm test && cat .env` starts with
+  an allowed command, so the string is split on `; && || |` and each part judged alone, with
+  `$(…)`, backticks and trailing `&` refused outright (a backgrounded process outlives the
+  timeout — that is how a browser survived the turn that launched it). Path-shaped arguments then
+  go through the same root/secret/blacklist/protected checks the file tools use, so `cat .env.aas`
+  and `echo > plans/master_plan.md` are refused even though `cat` and `echo` are allowlisted.
+  `_DANGEROUS_PATTERNS` stays as a backstop. **Approval mode does not gate tool calls** — it gates
+  the turn, and by the time the human sees Approve/Reject every command has already run; the
+  allowlist is the only thing standing between the builder and the user's machine. Every command
+  is written to `audit.jsonl` as a `run_bash` event with its verdict, refusals included.
+  **This bounds blast radius; it is not a sandbox** — `npm test` runs whatever `package.json` says.
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
 - **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
   `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.
