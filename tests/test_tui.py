@@ -55,7 +55,9 @@ class _Store:
         self.notes = []
         self.cleared = False
         self.tasks = []
+        self.human_tasks = []
         self.audits = []
+        self.skipped = []
 
     def write_human_note(self, note):
         self.notes.append(note)
@@ -65,6 +67,21 @@ class _Store:
 
     def write_current_task(self, task):
         self.tasks.append(task)
+
+    def write_human_task(self, task):
+        self.human_tasks.append(task)
+
+    def read_session(self):
+        return {"active_phase": 1}
+
+    def read_current_task(self):
+        return "the task\n"
+
+    def clear_current_task(self):
+        self.tasks.append("")
+
+    def update_subplan_task_status(self, phase, task, status):
+        self.skipped.append((phase, task, status))
 
     def append_audit(self, event, data):
         self.audits.append((event, data))
@@ -281,7 +298,14 @@ def test_escape_clears_draft_without_clearing_store():
     run(inner())
 
 
-def test_slash_do_sets_task():
+def test_slash_do_queues_the_task_without_touching_current_task():
+    """/do writes the pending-task file, never current_task.md.
+
+    Both are written by different threads; `_finalise_turn` rewrites the
+    current task at the end of every turn, so a /do that wrote there directly
+    was destroyed whenever it arrived mid-turn.
+    """
+
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
@@ -290,8 +314,27 @@ def test_slash_do_sets_task():
             for ch in "/do fix":
                 await pilot.press("space" if ch == " " else ch)
             await pilot.press("enter")
-            assert store.tasks == ["fix"]
+            assert store.human_tasks == ["fix"]
+            assert store.tasks == []
             assert ("human_command", {"command": "/do", "args": "fix"}) in store.audits
+
+    run(inner())
+
+
+def test_bare_command_keeps_its_text_for_the_argument():
+    """The palette completes on Enter, so a second Enter submits the command
+    with no argument. Keep the text — the user only has to finish the line."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
+            for ch in "/do ":
+                await pilot.press("space" if ch == " " else ch)
+            await pilot.press("enter")
+            assert store.human_tasks == []
+            assert app.query_one("#prompt-input").value == "/do "
 
     run(inner())
 
@@ -327,14 +370,37 @@ def test_palette_completion_uses_filtered_matches():
     async def inner():
         app = AimandshootApp()
         async with app.run_test() as pilot:
-            # "/s" filters to /skip only; completing must not pick /do (index 0
-            # of the full list) — the filtered list is what the palette shows.
+            # "/cons" filters to /constraint only; completing must not pick /do
+            # (index 0 of the full list) — the filtered list is what shows.
+            for ch in "/cons":
+                await pilot.press("slash" if ch == "/" else ch)
+            palette = app.query_one("#command-palette")
+            assert palette.display
+            palette.highlighted = 0
+            await pilot.press("enter")
+            # Trailing space: the command takes an argument, so completing it
+            # leaves the cursor ready for one rather than running it.
+            assert app.query_one("#prompt-input").value == "/constraint "
+
+    run(inner())
+
+
+def test_palette_enter_runs_an_argumentless_command():
+    """/skip needs no argument, so one Enter runs it. Completing and demanding
+    a second Enter is what produced '✖ /do requires a task description'."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            store = _Store()
+            app.set_store(store)
             await pilot.press("slash", "s")
             palette = app.query_one("#command-palette")
             assert palette.display
             palette.highlighted = 0
             await pilot.press("enter")
-            assert app.query_one("#prompt-input").value == "/skip"
+            assert store.skipped == [(1, "the task", "complete")]
+            assert app.query_one("#prompt-input").value == ""
 
     run(inner())
 
@@ -665,7 +731,9 @@ def test_do_on_a_finished_run_requests_a_restart(tmp_path):
             assert app._restart_requested is True
             assert app._ended is False  # back to a live run
             assert app._restart_event.is_set()
-            assert "redesign the UI" in store.read_current_task()
+            # Queued, not current: the restarted loop promotes it.
+            assert "redesign the UI" in store.read_human_task()
+            assert store.read_current_task().strip() == ""
 
     run(inner())
 
@@ -724,6 +792,7 @@ def test_runner_loop_restarts_on_do(tmp_path):
         import threading
 
         from aimandshoot.cli import run_orchestrator_loop
+        from aimandshoot.engine.orchestrator import Orchestrator
         from aimandshoot.state.plan_store import PlanStore
 
         store = PlanStore(tmp_path)
@@ -732,11 +801,20 @@ def test_runner_loop_restarts_on_do(tmp_path):
         runs = []
         run_gate = threading.Event()
 
+        class _NullDashboard:
+            def print(self, *_args, **_kwargs):
+                pass
+
         class FakeOrch:
+            """Stands in for the engine, but promotes a queued task with the
+            real `_promote_human_task` so the handshake is tested end to end."""
+
             def __init__(self):
                 self.store = store
+                self.dashboard = _NullDashboard()
 
             def run(self):
+                Orchestrator._promote_human_task(self)
                 runs.append(store.read_current_task())
                 run_gate.set()
 

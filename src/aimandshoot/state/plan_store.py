@@ -42,6 +42,7 @@ COMPLETED_FILE = PLANS_DIR / "completed.md"
 SESSION_FILE = META_DIR / "session.json"
 AUDIT_FILE = META_DIR / "audit.jsonl"
 HUMAN_NOTE_FILE = PLANS_DIR / "human_note.md"
+HUMAN_TASK_FILE = PLANS_DIR / "human_task.md"
 CONSTRAINTS_FILE = PLANS_DIR / "constraints.md"
 ARCHIVE_DIR = PLANS_DIR / "archive"
 
@@ -145,6 +146,29 @@ class PlanStore:
     def clear_current_task(self) -> None:
         """Clear current_task.md (e.g. after a task is marked complete)."""
         self._write_text(CURRENT_TASK_FILE, "")
+
+    # ------------------------------------------------------------------
+    # Pending human task
+    # ------------------------------------------------------------------
+
+    def read_human_task(self) -> str:
+        """Return the task a human queued with `/do`, or '' if none is waiting.
+
+        Deliberately a different file from `current_task.md`. The human types
+        from the UI thread while a turn is in flight, and `_finalise_turn`
+        rewrites the current task unconditionally — one file for both writers
+        meant a `/do` issued mid-turn was destroyed before the loop ever read
+        it, and only "worked" when retyped after the run had ended.
+        """
+        return self._read_text(HUMAN_TASK_FILE).strip()
+
+    def write_human_task(self, task: str) -> None:
+        """Queue a task to be promoted to current_task at the top of the loop."""
+        self._write_text(HUMAN_TASK_FILE, task.strip())
+
+    def clear_human_task(self) -> None:
+        """Clear the pending task once the loop has promoted it."""
+        self._write_text(HUMAN_TASK_FILE, "")
 
     # ------------------------------------------------------------------
     # Human note
@@ -283,6 +307,7 @@ class PlanStore:
                     self.root / CURRENT_TASK_FILE,
                     self.root / COMPLETED_FILE,
                     self.root / HUMAN_NOTE_FILE,
+                    self.root / HUMAN_TASK_FILE,
                 )
                 if p.exists() and p.read_text().strip()
             ]
@@ -669,6 +694,9 @@ def _blank_session() -> dict:
         "test_command": "",
         "protected": [],
         "approval_mode": "manual",  # manual | auto
+        # Who set current_task.md: the plan, or a human's /do. A human task is
+        # not a plan task, so finalising it must not tick a plan checkbox.
+        "current_task_source": "plan",  # plan | human
         "opus_call_count": 0,
         "retry_counts": {},  # task_name -> retry count
         "created_at": datetime.now(timezone.utc).isoformat(),

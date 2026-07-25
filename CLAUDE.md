@@ -164,6 +164,7 @@ project-root/
 │   ├── current_task.md      # Active task definition (Opus writes)
 │   ├── completed.md         # Append-only log of completed turns
 │   ├── human_note.md        # Human steering note — one turn, then cleared
+│   ├── human_task.md        # Task queued with /do — promoted by the loop, then cleared
 │   ├── constraints.md       # Standing human rules — every turn, survives archiving
 │   ├── subplans/phaseN.md   # Per-phase task lists with checkbox states
 │   └── archive/<stamp>/     # Plans retired by a new goal (archive_plans())
@@ -276,6 +277,15 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   prompt and every replan prompt, and survives `archive_plans()` — it describes the project, not
   the plan. Routing a standing rule through the one-turn channel is why a live run installed the
   dependencies it had been told not to use, one turn later.
+- **Only the loop writes `current_task.md`.** `/do` writes `plans/human_task.md`; the loop promotes
+  it (`_promote_human_task`) at the top of an iteration, *before* the "no current task → complete"
+  check, and clears it. The human types from the UI thread while a turn is in flight and
+  `_finalise_turn` rewrites the current task unconditionally, so sharing one file meant a `/do`
+  typed mid-turn was destroyed and the run announced itself complete — it only "worked" when
+  retyped after the run had ended. Promotion also sets `current_task_source="human"`, which stops
+  `_finalise_turn` ticking the plan's first open box: a task the human typed is not a task the plan
+  described. A builder's `<subplan_update>` still merges, because that one is verified against the
+  plan on disk.
 - **A replan says who asked and why.** `Decision.REPLAN` passes `trigger="human_replan"` and the
   human's reason through `_escalate_to_opus(..., trigger=, reason=)` into
   `assemble_opus_replan_prompt`, which also reads the note and the standing constraints. It used to

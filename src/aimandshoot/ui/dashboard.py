@@ -205,7 +205,10 @@ class Dashboard:
         lines = [f"  [bold]Overall: {done}/{total} ({pct}%)[/bold]\n"]
         for phase in s.phases:
             num = phase.get("number", "?")
-            title = phase.get("title", f"Phase {num}")
+            title = phase.get("title", "")
+            # An untitled phase is just "Phase 3" — not "Phase 3: " with a
+            # colon left hanging.
+            heading = f"Phase {num}: {title}" if title else f"Phase {num}"
             tasks = phase.get("tasks", [])
             pdone = sum(1 for t in tasks if t.get("status") == "complete")
             ptot = len(tasks)
@@ -214,13 +217,13 @@ class Dashboard:
             # active phase stays visible without scrolling.
             if ptot and pdone == ptot and num != s.active_phase:
                 lines.append(
-                    f"  [dim]Phase {num}: {title}  [green]✓[/green] ({pdone}/{ptot})[/dim]"
+                    f"  [dim]{heading}  [green]✓[/green] ({pdone}/{ptot})[/dim]"
                 )
                 lines.append("")
                 continue
             ph_style = "bold cyan" if num == s.active_phase else "bold white"
             lines.append(
-                f"  [{ph_style}]Phase {num}: {title}  ({pdone}/{ptot}  {ppct}%)[/{ph_style}]"
+                f"  [{ph_style}]{heading}  ({pdone}/{ptot}  {ppct}%)[/{ph_style}]"
             )
             for task in tasks:
                 name = task.get("name", "?")
@@ -283,8 +286,9 @@ def parse_plan_for_dashboard(
         m = _re.search(r"^#{1,3}\s+(.+)$", text, _re.MULTILINE)
         title = m.group(1).strip() if m else f"Phase {phase_num}"
         # Headings usually already start with "Phase N:" — strip it, the
-        # renderer adds its own prefix.
-        title = _re.sub(r"^Phase\s+\d+\s*[:\-—]\s*", "", title)
+        # renderer adds its own prefix. The separator is optional: a bare
+        # "# Phase 1" heading kept its whole text and rendered "Phase 1: Phase 1".
+        title = _re.sub(r"^Phase\s+\d+\s*[:\-—]?\s*", "", title).strip()
         tasks = []
         for match in _re.finditer(r"^\s*-\s+\[([x>\ ])\]\s+(.+)$", text, _re.MULTILINE):
             marker, name = match.group(1), match.group(2).strip()

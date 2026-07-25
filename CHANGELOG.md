@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A task typed with `/do` while a turn is running is no longer destroyed.** `/do` wrote
+  `plans/current_task.md` from the UI thread; the turn that was finishing then rewrote the
+  same file — with the model's next task, the next open subplan task, or nothing at all when
+  every box was ticked. The human's task was gone before the loop read it, so the run
+  announced "No current task — session complete" and the task only took effect when retyped
+  after the run had ended. A queued task now has its own file (`plans/human_task.md`) and only
+  the loop moves it into place, at the top of an iteration and before the completion check.
+  The acknowledgement says *queued — starts after this turn*, which is now what happens.
+- **Finishing a `/do` task no longer ticks a box in the plan.** A task the human typed is not
+  a task the plan described, so crediting the plan's first open task for it was wrong. A
+  builder's `<subplan_update>` still merges, because that one is verified against the plan on
+  disk.
+- **`Architect N calls` counts the session, not the process.** The dashboard's counters started
+  at zero and were only ever written by the code paths that increment them, so every resumed
+  session displayed 0 calls and $0.00 however much it had already spent.
+- **Palette Enter runs a command that needs no argument.** Completing `/skip`, `/rollback`,
+  `/pause` or `/help` and demanding a second Enter meant one keystroke too many submitted an
+  argument-less command — the source of `✖ /do requires a task description`. A command that
+  *does* need an argument now keeps what was typed and shows its usage, so only the argument
+  is missing.
+- **Untitled phases render as `Phase 1`, not `Phase 1: Phase 1`.** The "Phase N:" stripper
+  required a separator, so a bare `# Phase 1` heading kept its whole text as the title and the
+  renderer added its own prefix on top.
+
 ### Added
 - **`/constraint <rule>` — a standing rule that applies to every turn.** Plain text in the
   prompt box is a *steering note*: it reaches one builder turn and is then cleared. That

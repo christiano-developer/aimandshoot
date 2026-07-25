@@ -218,9 +218,20 @@ class PromptInput(Input):
                 idx = palette.highlighted
                 matches = app._palette_matches
                 if idx is not None and idx < len(matches):
-                    self.value = matches[idx][0]
-                    self.action_end()
+                    chosen = matches[idx][0]
                     palette.display = False
+                    if chosen.endswith(" "):
+                        # Listed with a trailing space = takes an argument.
+                        # Complete it and wait for the rest of the line.
+                        self.value = chosen
+                        self.action_end()
+                    else:
+                        # Nothing left to type, so Enter runs it. Completing
+                        # here and demanding a second Enter is what turned one
+                        # keystroke too many into "✖ /do requires a task
+                        # description".
+                        self.value = ""
+                        app._handle_slash_command(chosen, app._get_store())
                     event.prevent_default()
                     event.stop()
                 return
@@ -798,8 +809,10 @@ class AimandshootApp(App):
             return
 
         if text.startswith("/"):
-            self._handle_slash_command(text, self._get_store())
-            event.input.clear()
+            # A command that needs an argument keeps what was typed, so the
+            # user finishes the line instead of retyping the command.
+            if self._handle_slash_command(text, self._get_store()) is not False:
+                event.input.clear()
             return
 
         store = self._get_store()
@@ -813,7 +826,18 @@ class AimandshootApp(App):
             self.transcript("  [dim]✎ note cleared[/dim]")
         event.input.clear()
 
-    def _handle_slash_command(self, note: str, store) -> None:
+    def _usage_hint(self, usage: str) -> bool:
+        """Show a command's usage and report that the input should be kept.
+
+        Returning False tells `on_input_submitted` not to clear the box: the
+        command is right, only the argument is missing.
+        """
+        self.transcript(f"  [dim]usage: {escape(usage)}[/dim]")
+        return False
+
+    def _handle_slash_command(self, note: str, store) -> Optional[bool]:
+        """Run a slash command. Returns False when the input should be kept
+        (an argument is missing); anything else clears the prompt box."""
         cmd_parts = note.split(" ", 1)
         cmd = cmd_parts[0].lower()
         args = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
@@ -829,16 +853,24 @@ class AimandshootApp(App):
 
         if cmd == "/do":
             if args:
-                store.write_current_task(args)
+                # Queued, never written straight to current_task.md: the loop
+                # promotes it between turns. Writing the current task from here
+                # raced `_finalise_turn`, which rewrites that file at the end of
+                # every turn — a /do typed mid-turn was silently destroyed and
+                # only took effect when retyped after the run had ended.
+                store.write_human_task(args)
                 store.append_audit("human_command", {"command": "/do", "args": args})
-                self.transcript(f"  [blue]▶ task set:[/blue] {escape(args[:80])}")
                 if self._ended:
-                    # The loop has exited, so writing current_task.md would
-                    # leave the task sitting on disk with nothing reading it —
-                    # which is what "the run is finished, now what?" felt like.
+                    # The loop has exited, so nothing would ever promote it.
+                    self.transcript(f"  [blue]▶ task set:[/blue] {escape(args[:80])}")
                     self.request_restart()
+                else:
+                    self.transcript(
+                        f"  [blue]▶ task queued:[/blue] {escape(args[:80])}"
+                        "  [dim]— starts after this turn[/dim]"
+                    )
             else:
-                self.transcript("  [red]✖ /do requires a task description[/red]")
+                return self._usage_hint("/do <task description>")
 
         elif cmd == "/constraint":
             if args:
@@ -867,7 +899,7 @@ class AimandshootApp(App):
                 store.append_audit("human_command", {"command": "/plan", "args": args})
                 self.transcript(f"  [blue]▶ planning note:[/blue] {escape(args[:80])}")
             else:
-                self.transcript("  [red]✖ /plan requires a note[/red]")
+                return self._usage_hint("/plan <note>")
 
         elif cmd == "/skip":
             session = store.read_session()

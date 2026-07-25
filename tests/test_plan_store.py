@@ -480,3 +480,38 @@ class TestDurableConstraints:
 
         assert "no external dependencies" in plan_store.read_constraints()
         assert plan_store.read_master_plan().strip() == ""
+
+
+class TestPendingHumanTask:
+    """A task queued with `/do` lives in its own file. Sharing
+    `current_task.md` with the engine meant `_finalise_turn` overwrote a task
+    typed mid-turn, and the run announced itself complete with the human's
+    instruction already gone."""
+
+    def test_round_trip(self, plan_store: PlanStore):
+        plan_store.initialise()
+        assert plan_store.read_human_task() == ""
+        plan_store.write_human_task("  use a softer colour scheme  ")
+        assert plan_store.read_human_task() == "use a softer colour scheme"
+        plan_store.clear_human_task()
+        assert plan_store.read_human_task() == ""
+
+    def test_queued_task_is_independent_of_the_current_task(
+        self, plan_store: PlanStore
+    ):
+        plan_store.initialise()
+        plan_store.write_current_task("the plan's task")
+        plan_store.write_human_task("the human's task")
+        plan_store.clear_current_task()  # what _finalise_turn does at the end
+        assert plan_store.read_human_task() == "the human's task"
+
+    def test_a_pending_task_is_retired_with_the_plan(self, plan_store: PlanStore):
+        """A new goal archives the old plan; a task queued against that plan
+        must not survive into the new one."""
+        plan_store.initialise()
+        plan_store.write_master_plan("# Old goal")
+        plan_store.write_human_task("finish the old header")
+
+        plan_store.archive_plans()
+
+        assert plan_store.read_human_task() == ""

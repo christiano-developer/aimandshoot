@@ -392,6 +392,7 @@ class Orchestrator:
 
         install_interrupt_handler()
         self.dashboard.start()
+        self._seed_dashboard_from_session()
 
         try:
             self._main_loop()
@@ -408,6 +409,21 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Main loop
     # ------------------------------------------------------------------
+
+    def _seed_dashboard_from_session(self) -> None:
+        """Show what the session has already spent, not what this process has.
+
+        The dashboard's counters start at zero and are only ever set by the
+        code paths that increment them, so a resumed session displayed
+        "Architect 0 calls" and no cost however many turns it had behind it.
+        """
+        session = self.store.read_session()
+        usage = session.get("token_usage") or {}
+        self.dashboard.update_status(
+            turn=session.get("turn", 0),
+            opus_call_count=session.get("opus_call_count", 0),
+            session_cost=usage.get("total_cost", 0.0),
+        )
 
     def _sync_dashboard_plan(self) -> None:
         from ..ui.dashboard import parse_plan_for_dashboard
@@ -469,6 +485,11 @@ class Orchestrator:
                     break
                 # CONTINUE — fall through
 
+            # A task queued with /do is promoted here, before the completion
+            # check — so a task typed while the last turn was finishing starts
+            # a turn instead of arriving to a loop that has already exited.
+            self._promote_human_task()
+
             # Check for work
             current_task = self.store.read_current_task()
             if not current_task.strip():
@@ -481,6 +502,27 @@ class Orchestrator:
             should_continue = self._execute_turn()
             if not should_continue:
                 break
+
+    def _promote_human_task(self) -> None:
+        """Make a task queued with `/do` the current task.
+
+        The human writes to `plans/human_task.md` from the UI thread; only the
+        loop moves it into `current_task.md`, and only between turns. That
+        separation is the whole fix: `_finalise_turn` rewrites the current task
+        unconditionally, so when both writers shared the file a `/do` typed
+        during a turn was overwritten and the run reported itself complete
+        with the human's task already gone.
+        """
+        pending = self.store.read_human_task()
+        if not pending:
+            return
+        self.store.write_current_task(pending)
+        self.store.clear_human_task()
+        self.store.update_session(current_task_source="human")
+        first_line = next(
+            (ln.strip() for ln in pending.splitlines() if ln.strip()), pending
+        )
+        self.dashboard.print(f"[blue]▶ human task:[/blue] {first_line[:80]}")
 
     # ------------------------------------------------------------------
     # Turn execution
@@ -1141,15 +1183,20 @@ class Orchestrator:
         tests_passed: Optional[bool] = None,
         decision: str = "approve",
     ) -> None:
-        active_phase = self.store.read_session().get("active_phase", 1)
+        session = self.store.read_session()
+        active_phase = session.get("active_phase", 1)
         phase_was_complete = self._phase_tasks_complete(active_phase)
+        # A task the human typed with /do is not a task from the plan, so
+        # finishing it must not tick the plan's first open box — that would
+        # credit the plan for work it never described.
+        human_task = session.get("current_task_source") == "human"
 
         if parsed.plan_diff.subplan_update:
             if not self._apply_subplan_update(
                 active_phase, parsed.plan_diff.subplan_update
-            ):
+            ) and not human_task:
                 self._mark_first_open_task_done(active_phase)
-        else:
+        elif not human_task:
             # No subplan update from the model — tasks run in order and the
             # human just approved this turn, so the first open box of the
             # active phase is the task that was executed. Mark it done, or
@@ -1195,6 +1242,10 @@ class Orchestrator:
         self.store.append_completed(outcome_text)
         self.store.write_outcome(turn, outcome_text)
         self.store.clear_human_note()
+        if human_task:
+            # The human's task is done; whatever runs next comes from the plan
+            # again (or from the next /do, which sets this back itself).
+            self.store.update_session(current_task_source="plan")
         reset_retry(self.store, task_name)
 
         # Target-project development logs (human-readable, newest first).

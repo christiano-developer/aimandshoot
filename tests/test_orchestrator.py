@@ -368,6 +368,12 @@ class TestPhaseTitleParsing:
         )
         assert phases[0]["title"] == "Core Functionality"
 
+    def test_bare_phase_heading_has_no_title(self):
+        """"# Phase 1" with nothing after it kept its whole text as the title,
+        and the renderer's own prefix made it "Phase 1: Phase 1"."""
+        phases = parse_plan_for_dashboard("# Master", {1: "# Phase 1\n\n- [ ] a\n"})
+        assert phases[0]["title"] == ""
+
     def test_checkbox_tasks_counted(self):
         phases = parse_plan_for_dashboard(
             "# Master",
@@ -914,3 +920,123 @@ class TestHumanReplanIsLabelled:
         orch._execute_turn()
         assert captured["trigger"] == "human_replan"
         assert captured["reason"] == ""
+
+
+# ======================================================================
+# A queued human task survives the turn it was typed during (run-8)
+# ======================================================================
+
+
+class TestQueuedHumanTask:
+    """`/do` used to write `current_task.md` from the UI thread while the
+    engine was finishing a turn. `_finalise_turn` rewrites that file
+    unconditionally, so a task typed mid-turn was overwritten before the loop
+    read it — the run reported itself complete and the user had to retype the
+    task after "Session ended" for it to take. The pending task now has its own
+    file and only the loop promotes it.
+    """
+
+    def _complete_project(self, orch: Orchestrator) -> None:
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [x] all done\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_current_task("the last task")
+
+    def test_finalise_turn_cannot_destroy_a_queued_task(self, orch: Orchestrator):
+        self._complete_project(orch)
+
+        # The human types /do while the turn is still finishing.
+        orch.store.write_human_task("use a softer colour scheme")
+        # …and the turn finishes, clearing the current task (every box ticked).
+        orch._finalise_turn(1, "the last task", _parsed())
+        assert orch.store.read_current_task().strip() == ""
+
+        orch._promote_human_task()
+        assert "softer colour scheme" in orch.store.read_current_task()
+        assert orch.store.read_human_task() == ""  # consumed exactly once
+
+    def test_promotion_runs_before_the_completion_check(self, orch: Orchestrator):
+        """The loop must not declare the session complete with a task queued."""
+        self._complete_project(orch)
+        orch.store.clear_current_task()
+        orch.store.write_human_task("redesign the header")
+
+        executed = []
+
+        def fake_turn():
+            executed.append(orch.store.read_current_task())
+            return False  # one turn, then stop
+
+        orch._execute_turn = fake_turn
+        orch._main_loop()
+
+        assert len(executed) == 1, "the loop completed instead of running the task"
+        assert "redesign the header" in executed[0]
+        assert orch.store.read_session()["status"] != "complete"
+
+    def test_a_human_turn_does_not_tick_a_plan_checkbox(self, orch: Orchestrator):
+        """A task the human typed is not a task the plan described."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] build the parser\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_human_task("tweak the colours")
+        orch._promote_human_task()
+
+        orch._finalise_turn(1, "tweak the colours", _parsed())
+
+        assert "- [ ] build the parser" in orch.store.read_subplan(1)
+
+    def test_the_source_resets_so_the_next_turn_is_a_plan_turn(
+        self, orch: Orchestrator
+    ):
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] a\n- [ ] b\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_human_task("one-off tweak")
+        orch._promote_human_task()
+        assert orch.store.read_session()["current_task_source"] == "human"
+
+        orch._finalise_turn(1, "one-off tweak", _parsed())
+        assert orch.store.read_session()["current_task_source"] == "plan"
+
+        # The plan resumes where it was, and now ticks normally again.
+        orch._finalise_turn(2, "a", _parsed())
+        assert "- [x] a" in orch.store.read_subplan(1)
+
+    def test_a_builder_subplan_update_still_merges_on_a_human_turn(
+        self, orch: Orchestrator
+    ):
+        """Skipping the auto-tick must not gag the builder: an update verified
+        against the plan on disk is still a real progress report."""
+        orch.store.initialise()
+        orch.store.write_subplan(1, "# Phase 1\n\n- [ ] a\n- [ ] b\n")
+        orch.store.update_session(active_phase=1)
+        orch.store.write_human_task("also fix b while you are there")
+        orch._promote_human_task()
+
+        orch._finalise_turn(1, "t", _parsed(subplan_update="- [x] b\n"))
+
+        text = orch.store.read_subplan(1)
+        assert "- [x] b" in text
+        assert "- [ ] a" in text  # nothing auto-ticked
+
+
+class TestDashboardSeededFromSession:
+    """A resumed session displayed "Architect 0 calls" and no cost: the
+    dashboard counters started at zero and only the code paths that increment
+    them ever wrote a value."""
+
+    def test_run_seeds_counters_from_disk(self, orch: Orchestrator, monkeypatch):
+        orch.store.initialise()
+        orch.store.update_session(turn=7, opus_call_count=5)
+        orch.store.add_token_usage("m", 10, 20, 0.42)
+
+        seen = {}
+        monkeypatch.setattr(
+            orch.dashboard, "update_status", lambda **kw: seen.update(kw)
+        )
+        orch._seed_dashboard_from_session()
+
+        assert seen["opus_call_count"] == 5
+        assert seen["turn"] == 7
+        assert seen["session_cost"] == pytest.approx(0.42)
