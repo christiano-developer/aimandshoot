@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Builder shell commands now run under kernel confinement (macOS seatbelt).** The allowlist
+  added below bounds *which* commands run; it cannot bound what they *do*, because `npm test`
+  runs whatever `package.json` says and `sh -c '…'` hides its work from analysis entirely.
+  Every allowlisted command is an entry point to arbitrary code, so string matching stops
+  casual out-of-scope actions and nothing more. Commands are now wrapped in `sandbox-exec`
+  with **no network, no writes outside the project root, no writes into `plans/` or
+  `.aimandshoot/`, and no reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains or any
+  `.env*`/`*.pem`/`*.key`/`id_rsa*`** — enforced at the syscall, not by a regex.
+  `bash_sandbox: auto | require | off` (`require` fails closed with no backend);
+  `bash_network: false` by default.
+
+  The allowlist is kept alongside it, not replaced: the kernel judges capability, the allowlist
+  judges intent, and `rm -rf src/` uses no forbidden capability while still destroying the
+  project.
+
+  **Known limits, stated plainly.** General read confinement is not attempted — the project root
+  and the toolchains both live under `$HOME`, and denying it stopped `python` resolving its own
+  `.venv`. Confinement rests on writes and network with named secrets denied, so network denial
+  is what makes broad read access tolerable; setting `bash_network: true` weakens the guarantee
+  materially. The OS temp directories stay writable because pytest and npm need them. There is
+  no Linux backend yet: `bubblewrap` is the right answer but could not be verified from the
+  machine this was written on, and a confinement path that silently confines nothing is worse
+  than an honest "unconfined" — so Linux reports no backend and `require` refuses to run.
 - **`run_bash` is now deny-by-default.** A live run executed
   `open -a "Google Chrome" index.html` with `approval_mode: manual` set, because approval
   gates the *turn*, not the tool calls inside it — by the time the human sees Approve/Reject

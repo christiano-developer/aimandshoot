@@ -111,6 +111,13 @@ class ToolConfig:
                    unlike `whitelist` an explicitly empty list means "no
                    shell at all", not "anything goes". None (the default)
                    means "unspecified" and takes DEFAULT_BASH_ALLOW.
+    bash_sandbox:  Kernel confinement for shell commands (tools/confinement.py):
+                   "auto" confines when a backend exists, "require" fails
+                   closed without one, "off" runs unconfined. NOTE this is a
+                   different thing from `sandbox` above, which is dry-run mode.
+    bash_network:  Whether confined commands may reach the network. False by
+                   default — exfiltration is the failure that matters most,
+                   and denying it is what makes broad read access tolerable.
     """
 
     root: Path
@@ -122,6 +129,8 @@ class ToolConfig:
     snapshot_fn: Optional[object] = None  # callable(turn: int, path: Path) -> None
     turn: int = 0
     bash_allow: Optional[list[str]] = None
+    bash_sandbox: str = "auto"  # auto | require | off
+    bash_network: bool = False
 
     def __post_init__(self) -> None:
         # A ToolConfig built without an explicit policy (tests, ad-hoc callers)

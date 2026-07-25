@@ -138,6 +138,8 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         # Absent key → None → the built-in allowlist. An explicit `[]` in
         # config.yaml is honoured as "no shell".
         bash_allow=raw.get("bash_allow"),
+        bash_sandbox=str(raw.get("bash_sandbox", "auto")),
+        bash_network=bool(raw.get("bash_network", False)),
     )
 
 

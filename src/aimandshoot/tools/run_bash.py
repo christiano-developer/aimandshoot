@@ -29,10 +29,13 @@ Also: commands run with cwd=project_root, a hard timeout kills runaway
 processes, sandbox mode reports without executing, and stdout+stderr are
 captured.
 
-**What this is not.** An allowlist over command prefixes stops casual
-out-of-scope actions. It cannot stop a determined bypass through an
-allowlisted entry point — `npm test` runs whatever `package.json` says. This
-reduces blast radius; it is not a sandbox.
+**And then the kernel.** The allowlist cannot bound what an allowed command
+*does* — `npm test` runs whatever `package.json` says. So the command is also
+executed under `tools/confinement.py`, which denies network and writes outside
+the project at the kernel level. The two are complementary, not redundant: the
+kernel judges capability, the allowlist judges intent. `rm -rf src/` uses no
+forbidden capability and would still destroy the project; only the allowlist
+stops that. Neither layer subsumes the other, so both stay.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +53,7 @@ from .base import (
     _matches_never_write,
     resolve,
 )
+from .confinement import NONE, detect_backend, wrap_command
 
 DEFAULT_TIMEOUT = 30  # seconds
 
@@ -292,7 +297,23 @@ def run_bash(
     if refusal:
         return ToolResult(ok=False, error=refusal, blocked=True)
 
-    # Sandbox — report without executing
+    confinement = detect_backend()
+    if config.bash_sandbox == "require" and not confinement.active:
+        # Fail closed. "require" is the setting chosen by someone who does not
+        # want commands running unconfined, so an unavailable backend must
+        # stop the command, never quietly downgrade it.
+        return ToolResult(
+            ok=False,
+            blocked=True,
+            error=(
+                "Command refused — `bash_sandbox: require` is set but no "
+                f"confinement backend is available ({confinement.reason}). "
+                "Set `bash_sandbox: auto` to run unconfined, at your risk."
+            ),
+        )
+
+    # Dry run — report without executing. (`config.sandbox` is dry-run mode,
+    # a different thing from confinement; see tools/confinement.py.)
     if config.sandbox:
         return ToolResult(
             ok=True,
@@ -300,10 +321,27 @@ def run_bash(
             metadata={"sandbox": True, "command": command},
         )
 
+    argv = None
+    profile_path = None
+    if config.bash_sandbox != "off":
+        profile_path = Path(tempfile.mkstemp(suffix=".sb", prefix="aimandshoot-")[1])
+        argv = wrap_command(
+            command,
+            config.root,
+            confinement,
+            allow_network=config.bash_network,
+            protected=config.protected,
+            profile_path=profile_path,
+        )
+
+    # Recorded on every result so "was that command actually confined?" is
+    # answerable from the audit log rather than assumed.
+    confined = confinement.backend if argv else NONE
+
     try:
         proc = subprocess.run(
-            command,
-            shell=True,
+            argv if argv else command,
+            shell=argv is None,
             cwd=str(config.root),
             capture_output=True,
             text=True,
@@ -313,10 +351,13 @@ def run_bash(
         return ToolResult(
             ok=False,
             error=f"Command timed out after {timeout}s: {command}",
-            metadata={"command": command, "timeout": timeout},
+            metadata={"command": command, "timeout": timeout, "confined": confined},
         )
     except OSError as e:
         return ToolResult(ok=False, error=f"Failed to execute command: {e}")
+    finally:
+        if profile_path is not None:
+            profile_path.unlink(missing_ok=True)
 
     combined_output = _combine(proc.stdout, proc.stderr)
 
@@ -330,6 +371,7 @@ def run_bash(
                 "exit_code": proc.returncode,
                 "stdout": proc.stdout,
                 "stderr": proc.stderr,
+                "confined": confined,
             },
         )
 
@@ -341,6 +383,7 @@ def run_bash(
             "exit_code": 0,
             "stdout": proc.stdout,
             "stderr": proc.stderr,
+            "confined": confined,
         },
     )
 

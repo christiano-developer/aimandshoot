@@ -260,7 +260,29 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   the turn, and by the time the human sees Approve/Reject every command has already run; the
   allowlist is the only thing standing between the builder and the user's machine. Every command
   is written to `audit.jsonl` as a `run_bash` event with its verdict, refusals included.
-  **This bounds blast radius; it is not a sandbox** — `npm test` runs whatever `package.json` says.
+- **The allowlist bounds which commands run; the kernel bounds what they do.** Both layers are
+  kept because neither subsumes the other. The allowlist cannot judge behaviour — `npm test` runs
+  whatever `package.json` says, and `sh -c '…'` hides its work from segment analysis entirely. The
+  kernel cannot judge intent — `rm -rf src/` uses no forbidden capability and would still destroy
+  the project. So `tools/confinement.py` wraps every command in macOS seatbelt: **no network, no
+  writes outside the project root, no writes into `plans/`/`.aimandshoot/`, no reads of `~/.ssh`,
+  `~/.aws`, `~/.gnupg`, Keychains or any `.env*`/`*.pem`/`*.key`/`id_rsa*`**. `bash_sandbox` is
+  `auto` (confine when possible) / `require` (fail closed without a backend) / `off`. Do not
+  confuse it with `ToolConfig.sandbox`, which is **dry-run mode** — the names are kept distinct
+  deliberately, because one word for two guarantees is how a guard gets disabled by accident.
+  Three things about it are load-bearing and easy to break:
+  - **SBPL is last-match-wins**, so every secret denial must follow the broad allows. Reversed,
+    the project-root allow silently re-permits reading `.env`.
+  - **The secret regexes are SBPL source, not Python-escaped.** Writing `\\.env` yields a pattern
+    matching a literal backslash — a rule that reads correctly and enforces nothing. It shipped in
+    the first draft; there is a test that reads a real secret through the finished profile because
+    a typo here fails *open*.
+  - **General read confinement is not attempted, on purpose.** The project root lives under
+    `$HOME`, as do the toolchains, so denying home broke `python` resolving its own `.venv`.
+    Confinement rests on writes and network with named secrets denied, and **network denial is
+    what makes the read gap tolerable** — a secret that cannot be sent anywhere is a far smaller
+    problem. Loosening `bash_network` weakens this materially. The one write exception is the OS
+    temp dirs, which pytest and npm need.
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
 - **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
   `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.

@@ -167,6 +167,8 @@ class OrchestratorConfig:
         effort: str = "medium",
         context_depth: int = 1,
         bash_allow: Optional[list] = None,
+        bash_sandbox: str = "auto",
+        bash_network: bool = False,
     ):
         self.root = Path(root)
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -195,6 +197,10 @@ class OrchestratorConfig:
         # Shell policy. None = unspecified (take the built-in allowlist); an
         # explicit [] disables the shell. Deny by default either way.
         self.bash_allow = bash_allow
+        # Kernel confinement for builder commands. Distinct from `sandbox`
+        # above, which is dry-run mode — see tools/confinement.py.
+        self.bash_sandbox = bash_sandbox
+        self.bash_network = bash_network
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +403,7 @@ class Orchestrator:
         install_interrupt_handler()
         self.dashboard.start()
         self._seed_dashboard_from_session()
+        self._report_confinement()
 
         try:
             self._main_loop()
@@ -413,6 +420,33 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Main loop
     # ------------------------------------------------------------------
+
+    def _report_confinement(self) -> None:
+        """Say once, at the top of the run, whether commands are confined.
+
+        Silence here would let a run that cannot confine anything look
+        identical to one that can — and the difference is whether the builder
+        can reach the network and the rest of the disk.
+        """
+        from ..tools.confinement import detect_backend
+
+        if self.config.bash_sandbox == "off":
+            self.dashboard.print(
+                "[yellow]⚠ Shell confinement is off — commands run with your "
+                "own privileges (allowlist only).[/yellow]"
+            )
+            return
+        confinement = detect_backend()
+        if confinement.active:
+            net = "network allowed" if self.config.bash_network else "no network"
+            self.dashboard.print(
+                f"[dim]Shell commands confined ({confinement.backend}, {net}).[/dim]"
+            )
+        else:
+            self.dashboard.print(
+                f"[yellow]⚠ Shell commands are NOT confined — "
+                f"{confinement.reason}. The allowlist is the only guard.[/yellow]"
+            )
 
     def _seed_dashboard_from_session(self) -> None:
         """Show what the session has already spent, not what this process has.
@@ -915,6 +949,8 @@ class Orchestrator:
             sandbox=self.config.sandbox,
             max_file_bytes=self.config.max_file_bytes,
             bash_allow=self.config.bash_allow,
+            bash_sandbox=self.config.bash_sandbox,
+            bash_network=self.config.bash_network,
             snapshot_fn=lambda t, p: self.store.snapshot_file(t, p),
             turn=turn,
         )
@@ -982,6 +1018,10 @@ class Orchestrator:
                     "command": command,
                     "verdict": "refused" if res.blocked else ("ok" if res.ok else "failed"),
                     "exit_code": res.metadata.get("exit_code"),
+                    # Which backend confined it, or "none". "Was that command
+                    # actually confined?" must be answerable from the log
+                    # rather than assumed from the config file.
+                    "confined": res.metadata.get("confined", "none"),
                 },
             )
             if res.blocked:

@@ -57,5 +57,17 @@ max_retries: 3 # escalate to Opus after this many failures
 #   - "pytest"
 #   - "git status"
 
+# Kernel confinement for those commands (macOS seatbelt; no Linux backend yet).
+# The allowlist bounds WHICH commands run; it cannot bound what they DO, since
+# `npm test` runs whatever package.json says. Confinement denies network and
+# writes outside the project at the syscall, so both layers are kept.
+#
+# NOTE: unrelated to `sandbox`, which is dry-run mode.
+#   auto    → confine when a backend exists, warn once when it does not
+#   require → refuse to run any command without a backend (fail closed)
+#   off     → allowlist only
+bash_sandbox: auto
+bash_network: false # confined commands cannot reach the network
+
 # Dashboard
 dashboard_enabled: true
