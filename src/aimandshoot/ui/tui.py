@@ -1,26 +1,30 @@
 """
 tui.py — Full-screen Textual TUI for aimandshoot.
 
-Horizontal bands, top to bottom — no vertical split:
+Horizontal bands, top to bottom:
 
-  ┌ status ─────────────────────────────────────────────────────────┐
-  │ status · turn · model · architect · retries                     │
-  │ tokens · turn cost · session · budget · remaining               │
-  ├ session ────────────────────────────────────────────────────────┤
+  ┌ status ───────────────────────────┬ config ─────────────────────┐
+  │ status · turn · model · retries   │ architect · builder         │
+  │ tokens · cost · budget · left     │ autonomy · effort · ctx [c] │
+  ├ session ──────────────────────────┴─────────────────────────────┤
   │ the transcript: every event of the run, scrollable, selectable  │
   ├ plan ───────────────────────────────────────────────────────────┤
   │ phases and tasks, checkbox ground truth                         │
-  ├ config ─────────────────────────────────────────────────────────┤
-  │ one line of the live session settings — [c] opens all of them   │
   ├─────────────────────────────────────────────────────────────────┤
   │ menu bar (state / decisions)   ·   prompt (only when text is    │
   │                                     actually wanted)            │
   └─────────────────────────────────────────────────────────────────┘
 
-The layout is horizontal because the session's numbers are short and many:
+The bands are horizontal because the session's numbers are short and many:
 in a narrow right-hand column each one needs its own row, `Operation` wraps
 mid-sentence, and the plan falls below the fold. Across the full width they
 fit on two lines and the plan gets a band wide enough to read.
+
+Status and config then share the *same* band, split left/right, because two
+full-width bands is 7 rows of border and padding spent on ten short numbers
+and six short settings. Side by side they cost 4, the transcript gets the
+other 3, and the settings sit next to the numbers they explain instead of at
+the far bottom of the screen.
 
 All user interaction flows through the TUI — no raw input() calls in
 background threads. The orchestrator thread calls wait_for_decision()
@@ -53,7 +57,7 @@ from typing import NamedTuple, Optional
 from rich.markup import escape
 from textual import events
 from textual.app import App, ComposeResult
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, RichLog, Static
 
@@ -805,9 +809,19 @@ class AimandshootApp(App):
 
     /* Two content rows plus the border. The bars never wrap: a wrapped line
        would push the band's own content out of its fixed height, so a narrow
-       terminal truncates instead. */
-    #status-bar {
+       terminal truncates instead.
+
+       Status and config share this row. The split is 3:2 rather than even
+       because status carries the longer line — tokens, two costs, the budget
+       bar and the remainder — while config is two short pairs and four
+       one-word settings. */
+    #top-row {
         height: 4;
+    }
+
+    #status-bar {
+        width: 3fr;
+        height: 100%;
         border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
@@ -833,7 +847,8 @@ class AimandshootApp(App):
     }
 
     #config-bar {
-        height: 3;
+        width: 2fr;
+        height: 100%;
         border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
@@ -970,10 +985,11 @@ class AimandshootApp(App):
         ]
 
     def compose(self) -> ComposeResult:
-        yield Static(self._status_markup, id="status-bar", markup=True)
+        with Horizontal(id="top-row"):
+            yield Static(self._status_markup, id="status-bar", markup=True)
+            yield Static("", id="config-bar", markup=True)
         yield Transcript(id="transcript", markup=True, wrap=True)
         yield Static(self._plan_markup, id="plan-band", markup=True)
-        yield Static("", id="config-bar", markup=True)
         yield Static(MENU_WAITING, id="menu-bar", markup=True)
         yield PromptInput(placeholder=PROMPT_PLACEHOLDER, id="prompt-input")
         yield OptionList(id="command-palette")
@@ -984,7 +1000,14 @@ class AimandshootApp(App):
         self.query_one("#status-bar", Static).border_title = "status"
         self.query_one("#transcript", Transcript).border_title = "session"
         self.query_one("#plan-band", Static).border_title = "plan"
-        self.query_one("#config-bar", Static).border_title = "config"
+        # The affordance rides in the border title, not in the content: the
+        # band is two lines wide and the settings line is the one that
+        # overflows first, so "[c] settings" — the whole reason the band is
+        # worth clicking — was the first thing to be ellipsised away. Border
+        # titles are markup, hence the escaped bracket.
+        self.query_one("#config-bar", Static).border_title = (
+            "config  [cyan]\\[c][/cyan] settings"
+        )
         self.query_one("#prompt-input", PromptInput).display = False
         self._render_config()
         # 1s heartbeat keeps the busy indicator's elapsed time ticking.
@@ -1048,18 +1071,25 @@ class AimandshootApp(App):
         if cfg is None:
             bar.update("  [dim]No session config attached.[/dim]")
             return
-        parts = [
+        # Two lines to match the band's height. Model ids are long and the
+        # column is 2fr, so they get a line of their own and the short
+        # per-turn knobs share the second.
+        def row(*parts) -> str:
+            return "   ".join(
+                f"[dim]{label}[/dim] {escape(str(value))}" for label, value in parts
+            )
+
+        line1 = row(
             ("architect", getattr(cfg, "architect_model", "—")),
             ("builder", getattr(cfg, "builder_model", "—")),
+        )
+        line2 = row(
             ("autonomy", getattr(cfg, "approval_mode", "—")),
             ("effort", getattr(cfg, "effort", "—")),
             ("ctx", getattr(cfg, "context_depth", "—")),
             ("shell", getattr(cfg, "bash_sandbox", "—")),
-        ]
-        rendered = "   ".join(
-            f"[dim]{label}[/dim] {escape(str(value))}" for label, value in parts
         )
-        bar.update(f"  {rendered}   [dim]·[/dim]  [cyan][c][/cyan] [dim]settings[/dim]")
+        bar.update(f"  {line1}\n  {line2}")
 
     def note_config_change(self, setting: _Setting, shown: str) -> None:
         """Record a settings change in the transcript, and in the audit log

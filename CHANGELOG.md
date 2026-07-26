@@ -65,8 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   short and many: stacked in a narrow right-hand column each needed its own row, `Operation`
   wrapped mid-sentence, and the plan sat below the fold. They now read left to right across
   a status band at the top — status · turn · model · architect · retries, then tokens ·
-  costs · budget — with the transcript, the plan and the config as full-width bands under
-  it. `P` hides the plan band when the transcript matters more.
+  costs · budget — with the transcript and the plan as full-width bands under it. `P` hides
+  the plan band when the transcript matters more. Status and config share that top band,
+  split left/right: two full-width bands spent seven rows of border and padding on ten short
+  numbers and six short settings, and side by side they cost four, with the settings next to
+  the numbers they explain rather than at the bottom of the screen.
 - **The config panel became a settings screen.** It used to render five values that could
   only be changed by remembering four slash commands. `c` (or a click on the config band)
   now opens every field the session reads — models, autonomy, effort, context depth, budget,

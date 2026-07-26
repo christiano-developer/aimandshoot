@@ -598,20 +598,65 @@ def test_status_and_plan_are_separate_bands():
 
 
 def test_bands_stack_vertically_across_the_full_width():
-    """The layout is horizontal bands, not a left/right split: every band is
-    as wide as the screen and they sit one above the other."""
+    """The layout is horizontal bands, not a left/right split: the content
+    bands are as wide as the screen and sit one above the other."""
 
     async def inner():
         app = AimandshootApp()
         async with app.run_test(size=(100, 40)):
             widths = set()
             tops = []
-            for band_id in ("#status-bar", "#transcript", "#plan-band", "#config-bar"):
+            for band_id in ("#top-row", "#transcript", "#plan-band"):
                 region = app.query_one(band_id).region
                 widths.add(region.width)
                 tops.append(region.y)
             assert widths == {100}
             assert tops == sorted(tops)
+
+    run(inner())
+
+
+def test_status_and_config_share_the_top_row():
+    """Two full-width bands would spend 7 rows of border and padding on ten
+    short numbers and six short settings; side by side they cost 4."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(100, 40)):
+            status = app.query_one("#status-bar").region
+            config = app.query_one("#config-bar").region
+            transcript = app.query_one("#transcript").region
+
+            assert status.y == config.y  # the same band
+            assert status.height == config.height == 4
+            assert status.right == config.x  # flush, no gap
+            assert status.x + status.width + config.width == 100
+            assert status.width > config.width  # 3fr / 2fr — status is longer
+            assert transcript.y == status.y + status.height
+
+    run(inner())
+
+
+def test_config_bar_stays_within_its_two_content_rows():
+    """The config summary is two lines because the band is two lines: a third
+    would be pushed out of a fixed-height band and never seen."""
+
+    async def inner():
+        class Cfg:
+            architect_model = "gemini-3.1-pro-preview"
+            builder_model = "gemini-3.5-flash"
+            approval_mode = "auto"
+            effort = "medium"
+            context_depth = 1
+            bash_sandbox = "auto"
+
+        app = AimandshootApp()
+        app.set_session_config(Cfg())
+        async with app.run_test(size=(100, 40)):
+            bar = app.query_one("#config-bar")
+            assert bar.styles.text_wrap == "nowrap"
+            assert bar.styles.text_overflow == "ellipsis"
+            assert str(bar.render()).count("\n") == 1
 
     run(inner())
 
@@ -644,10 +689,13 @@ def test_config_bar_summarises_the_session_config():
         app = AimandshootApp()
         app.set_session_config(Cfg())
         async with app.run_test():
-            bar = str(app.query_one("#config-bar").render())
+            widget = app.query_one("#config-bar")
+            bar = str(widget.render())
             assert "claude-opus-4-6" in bar
             assert "manual" in bar
-            assert "settings" in bar  # the band says how to change it
+            # The band says how to change it — in the border title, where it
+            # cannot be ellipsised away by a long model id.
+            assert "settings" in str(widget.border_title)
 
     run(inner())
 
