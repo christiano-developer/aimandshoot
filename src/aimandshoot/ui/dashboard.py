@@ -164,19 +164,21 @@ class Dashboard:
             f"[{rem_color}]{'█' * filled}[/{rem_color}]"
             f"[dim]{'░' * (10 - filled)}[/dim]"
         )
+        # Two lines, read left to right: what the run is doing, then what it
+        # has spent. Stacked in a narrow column each of these needed its own
+        # row and the operation wrapped mid-sentence; across the full width
+        # they fit, and the eye scans a row faster than a column.
         markup = (
-            f"  [dim]Status[/dim]     [{sc}]{s.status}[/{sc}]\n"
-            f"  [dim]Turn[/dim]       {s.turn}\n"
-            f"  [dim]Model[/dim]      {s.model}\n"
-            f"  [dim]Operation[/dim]  [italic]{s.operation}[/italic]\n\n"
-            f"  [dim]Input tok[/dim]  {s.input_tokens:,}\n"
-            f"  [dim]Output tok[/dim] {s.output_tokens:,}\n"
-            f"  [dim]Turn cost[/dim]  ${s.turn_cost:.4f}\n\n"
-            f"  [dim]Session[/dim]    [bold]${s.session_cost:.4f}[/bold]\n"
-            f"  [dim]Budget[/dim]     {bar} ${s.budget_limit:.2f}\n"
-            f"  [dim]Remaining[/dim]  [{rem_color}]${remaining:.4f}[/{rem_color}]\n\n"
-            f"  [dim]Architect[/dim]  {s.opus_call_count} calls\n"
-            f"  [dim]Retries[/dim]    {s.retry_count}"
+            f"  [dim]status[/dim] [{sc}]{s.status}[/{sc}]"
+            f"   [dim]turn[/dim] {s.turn}"
+            f"   [dim]model[/dim] {s.model}"
+            f"   [dim]architect[/dim] {s.opus_call_count}"
+            f"   [dim]retries[/dim] {s.retry_count}\n"
+            f"  [dim]tokens[/dim] {s.input_tokens:,} in · {s.output_tokens:,} out"
+            f"   [dim]turn[/dim] ${s.turn_cost:.4f}"
+            f"   [dim]session[/dim] [bold]${s.session_cost:.4f}[/bold]"
+            f"   [dim]budget[/dim] {bar} ${s.budget_limit:.2f}"
+            f"   [dim]left[/dim] [{rem_color}]${remaining:.4f}[/{rem_color}]"
         )
         app.set_status(markup)
         # Keep the menu bar's busy indicator in sync with the operation.

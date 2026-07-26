@@ -61,6 +61,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `package.json` says.
 
 ### Changed
+- **The workspace is horizontal bands, not a two-pane split.** The session's numbers are
+  short and many: stacked in a narrow right-hand column each needed its own row, `Operation`
+  wrapped mid-sentence, and the plan sat below the fold. They now read left to right across
+  a status band at the top — status · turn · model · architect · retries, then tokens ·
+  costs · budget — with the transcript, the plan and the config as full-width bands under
+  it. `P` hides the plan band when the transcript matters more.
+- **The config panel became a settings screen.** It used to render five values that could
+  only be changed by remembering four slash commands. `c` (or a click on the config band)
+  now opens every field the session reads — models, autonomy, effort, context depth, budget,
+  alert threshold, retries, output cap, test command/timeout/required, dry run, shell
+  confinement, shell network, shell allowlist, write whitelist, max file size — navigable
+  with the arrow keys or the mouse, cycling on Enter, editing in place for free text, with
+  bad input refused at the point of typing rather than surfacing as a crash in the
+  orchestrator thread a turn later. Changes apply from the next turn (the engine re-reads
+  its config each turn) and persist to the project's `config.yaml`, except dry run. Changing
+  one of the five settings that bound what the builder may do is written to `audit.jsonl`.
+- **Transcript text is selectable and copyable.** Textual has drag-selection and ctrl+c copy,
+  but only for widgets that implement `get_selection` — and `RichLog`, the one widget holding
+  every error message the run produced, is not one of them. The transcript now is.
 - **The prompt box appears only when text is actually wanted.** A decision point now offers
   options, not a blinking text field. Single keys act directly; the box opens for
   `A` (approve + note), `r`, `o` or `/`, and closes again as soon as it is done. Escape

@@ -13,14 +13,20 @@ from __future__ import annotations
 
 import asyncio
 
-from textual.widgets import RichLog
+from textual.geometry import Offset
+from textual.selection import Selection
+from textual.widgets import Input, OptionList, RichLog
 
 from aimandshoot.ui.approvals import TurnSummary, make_file_diff
 from aimandshoot.ui.tui import (
     MENU_WAITING,
+    SETTINGS,
     AimandshootApp,
     PagerScreen,
+    SettingsScreen,
+    Transcript,
     _render_diffs_markup,
+    coerce_setting,
 )
 
 
@@ -108,14 +114,12 @@ def test_workspace_composes():
         app = AimandshootApp()
         async with app.run_test():
             for panel_id in (
-                "#workspace",
-                "#left-pane",
+                "#status-bar",
                 "#transcript",
+                "#plan-band",
+                "#config-bar",
                 "#menu-bar",
                 "#prompt-input",
-                "#right-pane",
-                "#state-panel",
-                "#config-panel",
             ):
                 assert app.query_one(panel_id) is not None
             # The prompt box exists but is off screen: a decision point offers
@@ -581,31 +585,83 @@ def test_menu_waiting_lists_keys():
     assert "[a]" in MENU_WAITING and "[A]" in MENU_WAITING
 
 
-def test_state_panel_merges_status_and_plan():
+def test_status_and_plan_are_separate_bands():
     async def inner():
         app = AimandshootApp()
         async with app.run_test():
-            app._apply_status("  Status: running")
+            app._apply_status("  status running")
             app._apply_plan("  Phase 1: setup")
-            panel = str(app.query_one("#state-panel").render())
-            assert "running" in panel and "Phase 1" in panel
+            assert "running" in str(app.query_one("#status-bar").render())
+            assert "Phase 1" in str(app.query_one("#plan-band").render())
 
     run(inner())
 
 
-def test_config_panel_renders_session_config():
+def test_bands_stack_vertically_across_the_full_width():
+    """The layout is horizontal bands, not a left/right split: every band is
+    as wide as the screen and they sit one above the other."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(100, 40)):
+            widths = set()
+            tops = []
+            for band_id in ("#status-bar", "#transcript", "#plan-band", "#config-bar"):
+                region = app.query_one(band_id).region
+                widths.add(region.width)
+                tops.append(region.y)
+            assert widths == {100}
+            assert tops == sorted(tops)
+
+    run(inner())
+
+
+def test_status_bar_is_two_lines_and_does_not_wrap():
+    """A wrapped status line would push content out of the band's fixed
+    height, so a narrow terminal must truncate instead."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(60, 30)):
+            bar = app.query_one("#status-bar")
+            assert bar.styles.text_wrap == "nowrap"
+            assert bar.styles.text_overflow == "ellipsis"
+            assert bar.region.height == 4  # 2 content rows + the border
+
+    run(inner())
+
+
+def test_config_bar_summarises_the_session_config():
     async def inner():
         class Cfg:
             architect_model = "claude-opus-4-6"
             builder_model = "claude-sonnet-4-6"
             approval_mode = "manual"
+            effort = "medium"
+            context_depth = 1
+            bash_sandbox = "auto"
 
         app = AimandshootApp()
         app.set_session_config(Cfg())
         async with app.run_test():
-            panel = str(app.query_one("#config-panel").render())
-            assert "claude-opus-4-6" in panel
-            assert "manual" in panel
+            bar = str(app.query_one("#config-bar").render())
+            assert "claude-opus-4-6" in bar
+            assert "manual" in bar
+            assert "settings" in bar  # the band says how to change it
+
+    run(inner())
+
+
+def test_plan_band_toggles_with_capital_p():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            band = app.query_one("#plan-band")
+            assert band.display is True
+            await pilot.press("P")
+            assert band.display is False
+            await pilot.press("P")
+            assert band.display is True
 
     run(inner())
 
@@ -662,8 +718,7 @@ def test_effort_command_mutates_config(tmp_path):
         async with app.run_test() as pilot:
             await _type_command(pilot, "/effort high")
             assert cfg.effort == "high"
-            panel = str(app.query_one("#config-panel").render())
-            assert "high" in panel
+            assert "high" in str(app.query_one("#config-bar").render())
 
     run(inner())
 
@@ -743,17 +798,26 @@ def test_config_command_without_config_reports_error():
 
 def test_no_opaque_background_fills():
     """The terminal's own background must show through: the only background
-    declaration allowed is `transparent`, plus the modal pager which has to
-    occlude what is under it."""
+    declaration allowed on a panel is `transparent`, plus the modal overlays
+    which have to occlude what is under them.
+
+    Cursor and hover fills are exempt by selector, not by colour: a cursor is
+    a fill by definition, and one drawn in `transparent` is not a cursor.
+    """
     import re
 
     css = AimandshootApp.CSS
-    values = [
-        v.strip() for v in re.findall(r"background:\s*([^;]+);", css)
-    ]
-    assert values, "expected explicit background declarations"
-    allowed = {"transparent", "$background"}
-    assert set(values) <= allowed, f"opaque fills found: {set(values) - allowed}"
+    offenders = set()
+    found_any = False
+    for block in re.finditer(r"([^{}]+)\{([^}]*)\}", css):
+        selector, body = block.group(1).strip(), block.group(2)
+        values = [v.strip() for v in re.findall(r"background:\s*([^;]+);", body)]
+        found_any = found_any or bool(values)
+        if "option-list--option" in selector:
+            continue  # the cursor / hover row
+        offenders |= set(values) - {"transparent", "$background"}
+    assert found_any, "expected explicit background declarations"
+    assert not offenders, f"opaque fills found: {offenders}"
 
 
 def test_borders_are_square():
@@ -981,3 +1045,495 @@ def test_scrollbars_are_one_cell():
     """Textual's default is 2 cells, which reads as a widget toolkit's
     furniture rather than a terminal tool."""
     assert "scrollbar-size: 1 1;" in AimandshootApp.CSS
+
+
+def test_scrollbars_are_hairlines_on_the_real_widgets():
+    """The CSS rule is not the guarantee — a later rule, or a widget the
+    selector misses, silently restores the 2-cell default."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(100, 40)):
+            for widget_id in ("#transcript", "#plan-band"):
+                styles = app.query_one(widget_id).styles
+                assert styles.scrollbar_size_vertical == 1
+                assert styles.scrollbar_size_horizontal == 1
+
+    run(inner())
+
+
+def test_transcript_has_no_horizontal_scrollbar():
+    """The transcript wraps, so a horizontal bar is furniture that costs a
+    row of the thing it is decorating."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(60, 30)) as pilot:
+            log = app.query_one("#transcript", Transcript)
+            log.write("x" * 500)
+            await pilot.pause()
+            assert log.styles.overflow_x == "hidden"
+            assert log.show_horizontal_scrollbar is False
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Selectable text
+# ---------------------------------------------------------------------------
+
+
+def test_transcript_text_can_be_extracted_for_copying():
+    """Textual selects by asking the widget for the text under the selection.
+    RichLog does not implement that, so without Transcript.get_selection the
+    one widget holding every error message is the one you cannot copy from."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            log = app.query_one("#transcript", Transcript)
+            log.write("  [red]Authentication failed (401)[/red]")
+            await pilot.pause()
+            selection = Selection(Offset(2, 0), Offset(23, 0))
+            extracted = log.get_selection(selection)
+            assert extracted is not None
+            assert extracted[0] == "Authentication failed"
+
+    run(inner())
+
+
+def test_selected_transcript_text_reaches_the_clipboard_path():
+    """The whole chain: the screen holds the selection, asks the widget for
+    the text, and hands it to ctrl+c's copy action."""
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            log = app.query_one("#transcript", Transcript)
+            log.write("  copy me please")
+            await pilot.pause()
+            app.screen.selections = {log: Selection(Offset(2, 0), Offset(14, 0))}
+            assert app.screen.get_selected_text() == "copy me plea"
+
+    run(inner())
+
+
+def test_a_plain_richlog_could_not_be_copied_from():
+    """Guards the reason Transcript exists: if a future refactor drops the
+    subclass for a bare RichLog, selection silently returns nothing."""
+    assert RichLog.get_selection is not Transcript.get_selection
+
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test(size=(80, 24)) as pilot:
+            plain = RichLog(markup=True, wrap=True)
+            await app.mount(plain)
+            plain.write("  copy me please")
+            await pilot.pause()
+            assert plain.get_selection(Selection(Offset(2, 0), Offset(14, 0))) is None
+
+    run(inner())
+
+
+# ---------------------------------------------------------------------------
+# Settings screen
+# ---------------------------------------------------------------------------
+
+
+def _full_cfg(root):
+    """A stand-in carrying every field the settings screen edits."""
+
+    class Cfg:
+        def __init__(self):
+            self.root = root
+            self.architect_model = "claude-opus-4-6"
+            self.builder_model = "claude-sonnet-4-6"
+            self.approval_mode = "manual"
+            self.effort = "medium"
+            self.context_depth = 1
+            self.budget_limit = 10.0
+            self.alert_threshold = 7.0
+            self.max_retries = 3
+            self.max_output_tokens = None
+            self.test_command = "pytest -q"
+            self.test_timeout = 120
+            self.test_required = False
+            self.sandbox = False
+            self.bash_sandbox = "auto"
+            self.bash_network = False
+            self.bash_allow = None
+            self.whitelist = []
+            self.max_file_bytes = 1_000_000
+
+    return Cfg()
+
+
+async def _open_settings(app, pilot):
+    await pilot.press("c")
+    await pilot.pause()
+    assert isinstance(app.screen, SettingsScreen)
+    return app.screen
+
+
+def _index_of(key: str) -> int:
+    return [s.key for s in SETTINGS].index(key)
+
+
+def test_settings_opens_with_c_and_lists_every_setting(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        app.set_session_config(_full_cfg(tmp_path))
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            options = screen.query_one("#settings-list", OptionList)
+            assert options.option_count == len(SETTINGS)
+            assert len(SETTINGS) >= 15  # "all the configs", not the four with commands
+
+    run(inner())
+
+
+def test_every_setting_names_a_real_config_field(tmp_path):
+    """`setattr` on a typo'd key succeeds and creates a junk attribute: the
+    row would render, the change would look applied, and the engine would go
+    on reading the field that actually exists."""
+    from aimandshoot.engine.orchestrator import OrchestratorConfig
+
+    cfg = OrchestratorConfig(root=tmp_path)
+    missing = [s.key for s in SETTINGS if not hasattr(cfg, s.key)]
+    assert not missing, f"settings with no config field: {missing}"
+
+
+def test_settings_without_a_config_says_so_instead_of_opening():
+    async def inner():
+        app = AimandshootApp()
+        async with app.run_test() as pilot:
+            await pilot.press("c")
+            await pilot.pause()
+            assert not isinstance(app.screen, SettingsScreen)
+            log = app.query_one("#transcript", Transcript)
+            assert any("no session config" in s.text for s in log.lines)
+
+    run(inner())
+
+
+def test_enter_cycles_a_choice_and_mutates_the_live_config(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "approval_mode"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.approval_mode == "auto"
+
+    run(inner())
+
+
+def test_arrow_keys_cycle_without_selecting(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "effort"
+            )
+            await pilot.press("right")
+            await pilot.pause()
+            assert cfg.effort == "high"
+            await pilot.press("left")
+            await pilot.pause()
+            assert cfg.effort == "medium"
+
+    run(inner())
+
+
+def test_a_bool_setting_toggles(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "test_required"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.test_required is True
+
+    run(inner())
+
+
+def test_a_text_setting_opens_an_editor_and_applies_it(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "test_command"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            editor = screen.query_one("#settings-edit", Input)
+            assert editor.display is True
+            assert editor.value == "pytest -q"  # starts from what is set
+            editor.value = "npm test"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.test_command == "npm test"
+            assert editor.display is False
+
+    run(inner())
+
+
+def test_an_unparseable_number_is_refused_and_nothing_changes(tmp_path):
+    """Rejecting here rather than at the next turn matters: a bad budget
+    would otherwise surface as a crash inside the orchestrator thread."""
+
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "budget_limit"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            screen.query_one("#settings-edit", Input).value = "lots"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.budget_limit == 10.0
+            status = str(screen.query_one("#settings-status").render())
+            assert "expected a number" in status
+            # still editing — the box stays open so the value can be fixed
+            assert screen.query_one("#settings-edit", Input).display is True
+
+    run(inner())
+
+
+def test_shell_allowlist_distinguishes_blank_from_off(tmp_path):
+    """`run_bash` reads None as "take the built-in default" and [] as "no
+    shell at all"; an empty text box cannot express two different things."""
+    blank, err = coerce_setting(SETTINGS[_index_of("bash_allow")], "")
+    assert blank is None and err is None
+    off, err = coerce_setting(SETTINGS[_index_of("bash_allow")], "off")
+    assert off == [] and err is None
+    listed, err = coerce_setting(SETTINGS[_index_of("bash_allow")], "npm test, pytest")
+    assert listed == ["npm test", "pytest"] and err is None
+
+
+def test_a_change_persists_to_the_project_config(tmp_path):
+    """The difference between a settings screen and a set of slash commands
+    is that the setting is still set next time."""
+
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "effort"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            written = (tmp_path / "config.yaml").read_text()
+            assert 'effort: "high"' in written
+
+    run(inner())
+
+
+def test_persisted_settings_survive_a_reload(tmp_path):
+    """Writing a value that YAML reads back as something else is the failure
+    mode a settings screen invites: the row said `off`, the file said the
+    string "false"."""
+    from aimandshoot.cli import _persist_config
+    from aimandshoot.ui.tui import _yaml_value
+
+    cases = {
+        "effort": "high",
+        "test_required": True,
+        "bash_network": False,
+        "max_retries": 5,
+        "budget_limit": 2.5,
+        "test_command": "npm test",
+        "bash_allow": ["npm test", "pytest"],
+        "whitelist": [],
+        "max_output_tokens": None,
+    }
+    for key, value in cases.items():
+        setting = SETTINGS[_index_of(key)]
+        _persist_config(tmp_path, **{key: _yaml_value(setting, value)})
+
+    import yaml
+
+    loaded = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    for key, value in cases.items():
+        assert loaded[key] == value, f"{key}: {loaded[key]!r} != {value!r}"
+
+
+def test_dry_run_is_not_persisted(tmp_path):
+    """Dry run is a thing you switch on to look at a turn, not a property of
+    the project — persisting it would silently disarm the next session."""
+
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "sandbox"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.sandbox is True
+            assert not (tmp_path / "config.yaml").exists()
+
+    run(inner())
+
+
+def test_a_security_setting_change_is_audited(tmp_path):
+    """The allowlist and the confinement mode are what stand between the
+    builder and the machine; turning one off leaves a record."""
+
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        store = _Store()
+        app.set_store(store)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "bash_sandbox"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.bash_sandbox == "require"
+            assert ("config_change", {"setting": "bash_sandbox", "value": "require"}) in [
+                (kind, payload) for kind, payload in store.audits
+            ]
+
+    run(inner())
+
+
+def test_a_settings_change_still_reaches_the_transcript(tmp_path):
+    """App.query_one searches the *current* screen, so a change made while
+    the settings overlay is up must ask the workspace screen by name — or the
+    confirmation is silently dropped."""
+
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "effort"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            log = app._base().query_one("#transcript", Transcript)
+            assert any("effort" in s.text for s in log.lines)
+
+    run(inner())
+
+
+def test_clicking_the_config_band_opens_settings(tmp_path):
+    """A summary you can see but not act on is what made the old panel feel
+    like a label."""
+
+    async def inner():
+        app = AimandshootApp()
+        app.set_session_config(_full_cfg(tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.click("#config-bar")
+            await pilot.pause()
+            assert isinstance(app.screen, SettingsScreen)
+
+    run(inner())
+
+
+def test_clicking_a_settings_row_changes_it(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        async with app.run_test(size=(100, 40)) as pilot:
+            screen = await _open_settings(app, pilot)
+            row = _index_of("approval_mode")
+            await pilot.click(screen.query_one("#settings-list"), offset=(4, row))
+            await pilot.pause()
+            assert cfg.approval_mode == "auto"
+
+    run(inner())
+
+
+def test_escape_closes_settings(tmp_path):
+    async def inner():
+        app = AimandshootApp()
+        app.set_session_config(_full_cfg(tmp_path))
+        async with app.run_test() as pilot:
+            await _open_settings(app, pilot)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, SettingsScreen)
+
+    run(inner())
+
+
+def test_settings_reachable_while_a_decision_is_pending(tmp_path):
+    """Reading the plan and changing a setting are not answers to the
+    question on screen; having to approve a turn first is how the old config
+    panel ended up read-only in practice."""
+
+    async def inner():
+        app = AimandshootApp()
+        app.set_session_config(_full_cfg(tmp_path))
+        async with app.run_test() as pilot:
+            app._waiting = True
+            await pilot.press("c")
+            await pilot.pause()
+            assert isinstance(app.screen, SettingsScreen)
+            assert app._decision is None  # the decision is still pending
+
+    run(inner())
+
+
+def test_budget_change_updates_the_status_bar_budget(tmp_path):
+    """The dashboard copies budget_limit at construction; without the
+    injection the bar keeps measuring against the old ceiling."""
+
+    async def inner():
+        from aimandshoot.ui.dashboard import Dashboard
+
+        app = AimandshootApp()
+        cfg = _full_cfg(tmp_path)
+        app.set_session_config(cfg)
+        dashboard = Dashboard(budget_limit=10.0)
+        app.set_dashboard(dashboard)
+        async with app.run_test() as pilot:
+            screen = await _open_settings(app, pilot)
+            screen.query_one("#settings-list", OptionList).highlighted = _index_of(
+                "budget_limit"
+            )
+            await pilot.press("enter")
+            await pilot.pause()
+            screen.query_one("#settings-edit", Input).value = "3"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert cfg.budget_limit == 3.0
+            assert dashboard.state.budget_limit == 3.0
+
+    run(inner())

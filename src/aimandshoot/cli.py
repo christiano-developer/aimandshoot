@@ -945,7 +945,8 @@ def _run_with_tui(orch: "Orchestrator") -> None:
     from .ui.tui import AimandshootApp
 
     app = AimandshootApp()
-    app.set_session_config(orch.config)  # live config panel edits mutate this
+    app.set_session_config(orch.config)  # the settings screen edits this object
+    app.set_dashboard(orch.dashboard)  # so a budget change reaches the status bar
 
     t = threading.Thread(target=run_orchestrator_loop, args=(orch, app), daemon=True)
     t.start()

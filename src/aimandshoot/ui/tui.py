@@ -1,16 +1,26 @@
 """
 tui.py — Full-screen Textual TUI for aimandshoot.
 
-Two-pane workspace layout:
+Horizontal bands, top to bottom — no vertical split:
 
-  ┌───────────────────────────────┬────────────────────┐
-  │ transcript (scrollback)       │ session state      │
-  │   every event of the session  │   status · plan    │
-  │                               ├────────────────────┤
-  │ menu bar (state / decisions)  │ session config     │
-  │ prompt (only when text is     │   models · mode    │
-  │         actually wanted)      │                    │
-  └───────────────────────────────┴────────────────────┘
+  ┌ status ─────────────────────────────────────────────────────────┐
+  │ status · turn · model · architect · retries                     │
+  │ tokens · turn cost · session · budget · remaining               │
+  ├ session ────────────────────────────────────────────────────────┤
+  │ the transcript: every event of the run, scrollable, selectable  │
+  ├ plan ───────────────────────────────────────────────────────────┤
+  │ phases and tasks, checkbox ground truth                         │
+  ├ config ─────────────────────────────────────────────────────────┤
+  │ one line of the live session settings — [c] opens all of them   │
+  ├─────────────────────────────────────────────────────────────────┤
+  │ menu bar (state / decisions)   ·   prompt (only when text is    │
+  │                                     actually wanted)            │
+  └─────────────────────────────────────────────────────────────────┘
+
+The layout is horizontal because the session's numbers are short and many:
+in a narrow right-hand column each one needs its own row, `Operation` wraps
+mid-sentence, and the plan falls below the fold. Across the full width they
+fit on two lines and the plan gets a band wide enough to read.
 
 All user interaction flows through the TUI — no raw input() calls in
 background threads. The orchestrator thread calls wait_for_decision()
@@ -23,10 +33,15 @@ closes again as soon as they are done:
   a  approve                    A  approve + a note steering the next turn
   r  reject — reason required   o  replan  — reason required
   d  diffs   t  test output     e  edit in $EDITOR (TUI suspends)
-  p  pause   ?  help            /  open the box for a command or a note
+  p  pause   c  settings        P  show/hide the plan band
+  ?  help    /  open the box for a command or a note
 
 Escape closes the box and leaves the decision pending. PgUp/PgDn scroll the
 transcript from anywhere.
+
+Text is selectable: drag to select, ctrl+c to copy. Textual provides both,
+but only for widgets that implement `get_selection`, and `RichLog` — the one
+widget holding the run's error messages — does not. `Transcript` below does.
 """
 
 from __future__ import annotations
@@ -38,7 +53,7 @@ from typing import NamedTuple, Optional
 from rich.markup import escape
 from textual import events
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, RichLog, Static
 
@@ -62,7 +77,7 @@ MENU_WAITING = (
     "[bold white][e][/bold white] Edit  "
     "[bold magenta][p][/bold magenta] Pause  "
     "[bold blue][o][/bold blue] Replan  "
-    "[dim]\\[/] Command  [?] Help[/dim]"
+    "[dim][c] Settings  \\[/] Command  [?] Help[/dim]"
 )
 
 MENU_APPROVE_NOTE = (
@@ -77,7 +92,8 @@ MENU_REJECT = (
 
 MENU_ENDED = (
     "  [bold]run finished[/bold]  ·  [cyan]\\[/] then /do <task>[/cyan] continues"
-    "  ·  PgUp/PgDn scrolls  ·  [bold cyan][q][/bold cyan] exit"
+    "  ·  [cyan][c][/cyan] settings  ·  PgUp/PgDn scrolls"
+    "  ·  [bold cyan][q][/bold cyan] exit"
 )
 
 MENU_REPLAN = (
@@ -143,6 +159,12 @@ HELP_MARKUP = "\n".join(
         "  [bold magenta]p[/bold magenta]  pause the session",
         "  [bold blue]o[/bold blue]  force an architect replan — a reason is required",
         "",
+        "[bold]Workspace keys[/bold]",
+        "",
+        "  [bold cyan]c[/bold cyan]  open settings — every value the session reads",
+        "  [bold cyan]P[/bold cyan]  show or hide the plan band",
+        "  [bold cyan]?[/bold cyan]  this help",
+        "",
         "[bold]The prompt box[/bold]",
         "",
         "  It is not always on screen: a decision point offers options, not a "
@@ -166,18 +188,22 @@ HELP_MARKUP = "\n".join(
         "  [cyan]/skip[/cyan]              skip the current task",
         "  [cyan]/rollback[/cyan]          roll back the last turn (asks to confirm)",
         "  [cyan]/pause[/cyan]             pause the session",
+        "  [cyan]/settings[/cyan]          open the settings screen",
         "  [cyan]/help[/cyan]              list commands in the transcript",
         "",
         "[bold]Session config (applies next turn)[/bold]",
         "",
+        "  Everything is editable on the settings screen "
+        "([bold cyan]c[/bold cyan]) — these are shortcuts:",
         "  [cyan]/model architect|builder <id>[/cyan]  switch a model",
         "  [cyan]/effort low|medium|high[/cyan]        output + thinking budget",
         "  [cyan]/auto on|off[/cyan]                   auto-approve when tests pass",
         "  [cyan]/context <0-5>[/cyan]                 recent turns sent per prompt",
         "",
-        "[bold]Scrolling[/bold]",
+        "[bold]Scrolling and copying[/bold]",
         "",
         "  PgUp/PgDn or the mouse wheel scroll the transcript.",
+        "  Drag to select text; [bold cyan]ctrl+c[/bold cyan] copies the selection.",
         "",
         "[dim]Escape or q closes this overlay.  ? opens it any time.[/dim]",
     ]
@@ -203,7 +229,8 @@ class PagerScreen(ModalScreen):
             with VerticalScroll(id="pager-scroll"):
                 yield Static(self._body_markup, id="pager-body", markup=True)
             yield Static(
-                "  [dim]↑/↓ PgUp/PgDn scroll  ·  Escape/q close[/dim]",
+                "  [dim]↑/↓ PgUp/PgDn scroll  ·  drag to select, ctrl+c copies"
+                "  ·  Escape/q close[/dim]",
                 id="pager-hint",
                 markup=True,
             )
@@ -218,7 +245,455 @@ class PagerScreen(ModalScreen):
 
 
 # ---------------------------------------------------------------------------
-# Prompt input — always focused, dispatches decision hotkeys when empty
+# Settings — every value the running session reads
+# ---------------------------------------------------------------------------
+
+
+class _Setting(NamedTuple):
+    """One editable row of the settings screen.
+
+    `kind` decides how the value is edited: `choice`, `model` and `bool` cycle
+    in place (Enter, ←/→, or a click), everything else opens a one-line editor
+    pre-filled with the current value. `persist` writes the change through to
+    the project's `config.yaml` so it survives the session, which is the whole
+    difference between a settings screen and a set of slash commands.
+    """
+
+    key: str
+    label: str
+    kind: str
+    choices: tuple = ()
+    hint: str = ""
+    persist: bool = True
+
+
+# Order is deliberate: what a session is (models, autonomy), what it costs,
+# what it verifies, then what it is allowed to touch. Every field here is read
+# fresh by the engine each turn, so every one of them takes effect next turn.
+SETTINGS: tuple[_Setting, ...] = (
+    _Setting("architect_model", "architect model", "model", hint="plans and replans"),
+    _Setting("builder_model", "builder model", "model", hint="one task per turn"),
+    _Setting(
+        "approval_mode",
+        "autonomy",
+        "choice",
+        ("manual", "auto"),
+        "auto approves a turn whose tests pass",
+    ),
+    _Setting(
+        "effort",
+        "effort",
+        "choice",
+        ("low", "medium", "high"),
+        "output cap; high adds extended thinking",
+    ),
+    _Setting(
+        "context_depth",
+        "context depth",
+        "choice",
+        ("0", "1", "2", "3", "4", "5"),
+        "recent turn records sent with each prompt",
+    ),
+    _Setting("budget_limit", "budget (USD)", "float", hint="the run stops when spent"),
+    _Setting("alert_threshold", "alert at (USD)", "float", hint="warn once past this"),
+    _Setting(
+        "max_retries",
+        "max retries",
+        "int",
+        hint="failures before the architect replans",
+    ),
+    _Setting(
+        "max_output_tokens",
+        "output cap",
+        "int_or_blank",
+        hint="blank = the effort preset decides",
+    ),
+    _Setting(
+        "test_command", "test command", "text", hint="runs after a turn writes files"
+    ),
+    _Setting("test_timeout", "test timeout (s)", "int"),
+    _Setting(
+        "test_required",
+        "tests must pass",
+        "bool",
+        hint="on = a failing suite fails the turn",
+    ),
+    _Setting(
+        "sandbox",
+        "dry run",
+        "bool",
+        hint="on = propose file changes, write nothing",
+        persist=False,
+    ),
+    _Setting(
+        "bash_sandbox",
+        "shell confinement",
+        "choice",
+        ("auto", "require", "off"),
+        "kernel sandbox — require fails closed",
+    ),
+    _Setting(
+        "bash_network",
+        "shell network",
+        "bool",
+        hint="on lets confined commands reach the network",
+    ),
+    _Setting(
+        "bash_allow",
+        "shell allowlist",
+        "commands",
+        hint="blank = built-in default · 'off' = no shell at all",
+    ),
+    _Setting(
+        "whitelist",
+        "write whitelist",
+        "paths",
+        hint="blank = anywhere inside the project",
+    ),
+    _Setting("max_file_bytes", "max file bytes", "int"),
+)
+
+# Changing these changes what the builder is allowed to do to the machine, so
+# they are marked in the list and every change is written to the audit log.
+_SECURITY_KEYS = frozenset(
+    {"sandbox", "bash_sandbox", "bash_network", "bash_allow", "whitelist"}
+)
+
+SETTINGS_HINT = (
+    "  [dim]↑/↓ move  ·  Enter or click changes  ·  ←/→ cycles  ·  "
+    "Escape closes[/dim]"
+)
+
+
+def _model_choices(cfg) -> tuple:
+    """Model IDs valid for the session's provider, or () if unknown."""
+    try:
+        from ..providers.router import PROVIDER_MODELS, _resolve_provider
+
+        provider = _resolve_provider(None)
+        allowed = PROVIDER_MODELS.get(provider, {}).get("all") or ()
+        return tuple(allowed)
+    except Exception:
+        return ()
+
+
+def format_setting(cfg, setting: _Setting) -> str:
+    """Render one setting's current value for the list."""
+    value = getattr(cfg, setting.key, None)
+    if setting.kind == "bool":
+        return "on" if value else "off"
+    if setting.kind == "int_or_blank":
+        return "—  (effort preset)" if value in (None, "") else str(value)
+    if setting.kind in ("commands", "paths"):
+        if value is None:
+            return "—  (built-in default)"
+        if not value:
+            return "off  (no shell)" if setting.kind == "commands" else "—  (anywhere)"
+        return ", ".join(str(v) for v in value)
+    if setting.kind == "float":
+        try:
+            return f"{float(value):.2f}"
+        except (TypeError, ValueError):
+            return str(value)
+    if value in (None, ""):
+        return "—"
+    return str(value)
+
+
+def coerce_setting(setting: _Setting, raw: str):
+    """Parse typed text into the value the config expects.
+
+    Returns (value, None) or (None, error message). Rejecting here rather than
+    at the next turn matters: a bad `budget_limit` typed into the UI would
+    otherwise surface as a crash inside the orchestrator thread, where the
+    only symptom the user sees is the run stopping.
+    """
+    raw = raw.strip()
+    if setting.kind == "int_or_blank":
+        if not raw or raw in ("-", "—"):
+            return None, None
+        try:
+            n = int(raw)
+        except ValueError:
+            return None, f"{setting.label}: expected a whole number or blank"
+        if n <= 0:
+            return None, f"{setting.label}: must be greater than 0"
+        return n, None
+    if setting.kind == "int":
+        try:
+            n = int(raw)
+        except ValueError:
+            return None, f"{setting.label}: expected a whole number"
+        if n < 0:
+            return None, f"{setting.label}: must not be negative"
+        return n, None
+    if setting.kind == "float":
+        try:
+            f = float(raw)
+        except ValueError:
+            return None, f"{setting.label}: expected a number"
+        if f < 0:
+            return None, f"{setting.label}: must not be negative"
+        return f, None
+    if setting.kind == "commands":
+        # Blank means "take the built-in allowlist" and `off` means "no shell
+        # at all" — the same None/[] distinction run_bash enforces, spelled in
+        # words because an empty text box cannot express two different things.
+        if not raw:
+            return None, None
+        if raw.lower() in ("off", "none", "no shell"):
+            return [], None
+        return [part.strip() for part in raw.split(",") if part.strip()], None
+    if setting.kind == "paths":
+        if not raw:
+            return [], None
+        return [part.strip() for part in raw.split(",") if part.strip()], None
+    return raw, None
+
+
+def _yaml_value(setting: _Setting, value) -> str:
+    """Render a value as the scalar to write into config.yaml."""
+    if setting.kind == "bool":
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if setting.kind in ("commands", "paths"):
+        inner = ", ".join(f'"{v}"' for v in value)
+        return f"[{inner}]"
+    if setting.kind in ("int", "int_or_blank"):
+        return str(value)
+    if setting.kind == "float":
+        return f"{float(value):.2f}"
+    if setting.kind == "choice" and setting.key == "context_depth":
+        return str(value)
+    return f'"{value}"'
+
+
+class SettingsScreen(ModalScreen):
+    """Every setting the running session reads, editable with keys or mouse.
+
+    The engine re-reads `self.config` at the top of every turn, so a change
+    made here lands on the next turn with no plumbing — which is why the whole
+    config can be exposed rather than the four values that happened to have
+    slash commands.
+    """
+
+    def __init__(self, cfg) -> None:
+        super().__init__()
+        self._cfg = cfg
+        self._editing: Optional[_Setting] = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-box"):
+            yield Static(
+                "  [bold]Settings[/bold]  [dim]— every change applies from the "
+                "next turn[/dim]",
+                id="settings-title",
+                markup=True,
+            )
+            yield OptionList(id="settings-list")
+            yield Static("", id="settings-status", markup=True)
+            yield Input(id="settings-edit", select_on_focus=False)
+            yield Static(SETTINGS_HINT, id="settings-hint", markup=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#settings-edit", Input).display = False
+        # Start on the first row rather than on nothing: an unhighlighted list
+        # shows no cursor and no hint line, which reads as "not interactive".
+        self._rebuild(keep=0)
+        self.query_one("#settings-list", OptionList).focus()
+
+    # -- rendering -------------------------------------------------------
+
+    def _rebuild(self, keep: Optional[int] = None) -> None:
+        option_list = self.query_one("#settings-list", OptionList)
+        index = keep if keep is not None else option_list.highlighted
+        option_list.clear_options()
+        for setting in SETTINGS:
+            option_list.add_option(self._row(setting))
+        if index is not None and 0 <= index < len(SETTINGS):
+            option_list.highlighted = index
+        self._show_hint()
+
+    def _row(self, setting: _Setting) -> str:
+        value = escape(format_setting(self._cfg, setting))
+        mark = "[yellow]![/yellow]" if setting.key in _SECURITY_KEYS else " "
+        cyclable = setting.kind in ("choice", "model", "bool")
+        arrow = "[dim]▸[/dim]" if cyclable else "[dim]·[/dim]"
+        return f" {mark} [dim]{setting.label:<18}[/dim]{arrow} {value}"
+
+    def _show_hint(self) -> None:
+        setting = self._current()
+        status = self.query_one("#settings-status", Static)
+        if setting is None:
+            status.update("")
+            return
+        extra = ""
+        if setting.key in _SECURITY_KEYS:
+            extra = "  [yellow]— changes what the builder may do[/yellow]"
+        status.update(f"  [dim]{escape(setting.hint)}[/dim]{extra}")
+
+    def _current(self) -> Optional[_Setting]:
+        index = self.query_one("#settings-list", OptionList).highlighted
+        if index is None or not 0 <= index < len(SETTINGS):
+            return None
+        return SETTINGS[index]
+
+    # -- editing ---------------------------------------------------------
+
+    def _choices_for(self, setting: _Setting) -> tuple:
+        if setting.kind == "bool":
+            return (False, True)
+        if setting.kind == "model":
+            return _model_choices(self._cfg)
+        return setting.choices
+
+    def _cycle(self, setting: _Setting, step: int) -> None:
+        choices = self._choices_for(setting)
+        if not choices:
+            self._report(f"[yellow]no choices known for {setting.label}[/yellow]")
+            return
+        current = getattr(self._cfg, setting.key, None)
+        if setting.kind == "choice":
+            current = str(current)
+        try:
+            index = choices.index(current)
+        except ValueError:
+            index = -1
+        value = choices[(index + step) % len(choices)]
+        if setting.kind == "choice" and setting.key == "context_depth":
+            value = int(value)
+        self._apply(setting, value)
+
+    def _open_editor(self, setting: _Setting) -> None:
+        editor = self.query_one("#settings-edit", Input)
+        raw = format_setting(self._cfg, setting)
+        # The rendered placeholder text ("—  (anywhere)") is a label, not a
+        # value; editing should start from what is actually set.
+        if raw.startswith("—") or raw.startswith("off "):
+            raw = ""
+        self._editing = setting
+        editor.display = True
+        editor.placeholder = setting.hint or setting.label
+        editor.value = raw
+        editor.focus()
+        editor.action_end()
+        self.query_one("#settings-hint", Static).update(
+            "  [dim]Enter applies  ·  Escape cancels[/dim]"
+        )
+
+    def _close_editor(self) -> None:
+        editor = self.query_one("#settings-edit", Input)
+        editor.value = ""
+        editor.display = False
+        self._editing = None
+        self.query_one("#settings-hint", Static).update(SETTINGS_HINT)
+        self.query_one("#settings-list", OptionList).focus()
+
+    def _apply(self, setting: _Setting, value) -> None:
+        setattr(self._cfg, setting.key, value)
+        shown = format_setting(self._cfg, setting)
+        app = self.app
+        if isinstance(app, AimandshootApp):
+            app.note_config_change(setting, shown)
+        if setting.persist:
+            self._persist(setting, value)
+        self._rebuild()
+
+    def _persist(self, setting: _Setting, value) -> None:
+        """Write the change through to the project's config.yaml.
+
+        Best-effort: a session that cannot write its config is still a session
+        whose setting changed, and failing the edit because the file is
+        read-only would be the wrong trade.
+        """
+        try:
+            from ..cli import _persist_config
+
+            if setting.kind == "model":
+                _persist_config(
+                    self._cfg.root,
+                    architect_model=self._cfg.architect_model,
+                    builder_model=self._cfg.builder_model,
+                )
+            else:
+                _persist_config(
+                    self._cfg.root, **{setting.key: _yaml_value(setting, value)}
+                )
+        except Exception:
+            pass
+
+    def _report(self, markup: str) -> None:
+        self.query_one("#settings-status", Static).update(f"  {markup}")
+
+    # -- events ----------------------------------------------------------
+
+    def on_option_list_option_highlighted(self, event) -> None:
+        self._show_hint()
+
+    def on_option_list_option_selected(self, event) -> None:
+        setting = SETTINGS[event.option_index]
+        if setting.kind in ("choice", "model", "bool"):
+            self._cycle(setting, 1)
+        else:
+            self._open_editor(setting)
+        event.stop()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self._editing is None:
+            return
+        setting = self._editing
+        value, error = coerce_setting(setting, event.value)
+        if error:
+            self._report(f"[red]✖ {escape(error)}[/red]")
+            return
+        self._close_editor()
+        self._apply(setting, value)
+        event.stop()
+
+    def on_key(self, event: events.Key) -> None:
+        if self._editing is not None:
+            if event.key == "escape":
+                self._close_editor()
+                event.stop()
+            return
+        if event.key == "escape":
+            self.dismiss()
+            event.stop()
+            return
+        if event.key in ("left", "right"):
+            setting = self._current()
+            if setting is not None and setting.kind in ("choice", "model", "bool"):
+                self._cycle(setting, -1 if event.key == "left" else 1)
+            event.stop()
+
+
+# ---------------------------------------------------------------------------
+# Transcript — a RichLog you can copy out of
+# ---------------------------------------------------------------------------
+
+
+class Transcript(RichLog):
+    """The session scrollback, with text selection.
+
+    Textual selects text by asking the widget under the mouse for the text
+    under the selection; the base `Widget` implementation only works for
+    widgets that render to a `Content`, and `RichLog` renders line strips
+    instead — so out of the box the one widget holding every error message
+    the run produced is the one widget you cannot copy from. The strips
+    already carry their plain text; this hands it over.
+    """
+
+    def get_selection(self, selection):
+        text = "\n".join(strip.text for strip in self.lines)
+        return selection.extract(text), "\n"
+
+    def selection_updated(self, selection) -> None:
+        self.refresh()
+
+
+# ---------------------------------------------------------------------------
+# Prompt input — on screen only when something wants a line of text
 # ---------------------------------------------------------------------------
 
 
@@ -243,7 +718,7 @@ class PromptInput(Input):
 
         # Transcript scrolling works regardless of input state.
         if event.key in ("pageup", "pagedown"):
-            log = app.query_one("#transcript", RichLog)
+            log = app.query_one("#transcript", Transcript)
             if event.key == "pageup":
                 log.scroll_page_up()
             else:
@@ -328,19 +803,16 @@ class AimandshootApp(App):
         scrollbar-color-active: #6a9955;
     }
 
-    #workspace {
-        layout: horizontal;
-        height: 1fr;
-    }
-
-    #left-pane {
-        layout: vertical;
-        width: 3fr;
-    }
-
-    #right-pane {
-        layout: vertical;
-        width: 2fr;
+    /* Two content rows plus the border. The bars never wrap: a wrapped line
+       would push the band's own content out of its fixed height, so a narrow
+       terminal truncates instead. */
+    #status-bar {
+        height: 4;
+        border: solid #444444;
+        border-title-color: #888888;
+        padding: 0 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     #transcript {
@@ -348,6 +820,25 @@ class AimandshootApp(App):
         border: solid #444444;
         border-title-color: #888888;
         padding: 0 1;
+        overflow-x: hidden;
+    }
+
+    #plan-band {
+        height: 9;
+        border: solid #444444;
+        border-title-color: #888888;
+        padding: 0 1;
+        overflow-y: auto;
+        overflow-x: hidden;
+    }
+
+    #config-bar {
+        height: 3;
+        border: solid #444444;
+        border-title-color: #888888;
+        padding: 0 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
 
     #menu-bar {
@@ -365,21 +856,6 @@ class AimandshootApp(App):
         border: solid #6a9955;
     }
 
-    #state-panel {
-        height: 2fr;
-        border: solid #444444;
-        border-title-color: #888888;
-        padding: 0 1;
-        overflow-y: auto;
-    }
-
-    #config-panel {
-        height: 11;
-        border: solid #444444;
-        border-title-color: #888888;
-        padding: 0 1;
-    }
-
     #command-palette {
         display: none;
         height: 10;
@@ -390,22 +866,22 @@ class AimandshootApp(App):
         dock: bottom;
     }
 
-    PagerScreen {
+    PagerScreen, SettingsScreen {
         align: center middle;
         background: transparent;
     }
 
-    /* The pager takes the whole screen rather than floating as a dimmed
+    /* The overlays take the whole screen rather than floating as a dimmed
        card: a modal is the one place that must occlude what is under it,
        and full-bleed keeps it from needing a tinted backdrop to do so. */
-    #pager-box {
+    #pager-box, #settings-box {
         width: 100%;
         height: 100%;
         background: $background;
         border: solid #666666;
     }
 
-    #pager-title {
+    #pager-title, #settings-title {
         height: 1;
     }
 
@@ -414,9 +890,38 @@ class AimandshootApp(App):
         padding: 0 1;
     }
 
-    #pager-hint {
+    #pager-hint, #settings-hint {
         height: 1;
         color: #aaaaaa;
+    }
+
+    #settings-list {
+        height: 1fr;
+        border: none;
+        padding: 0 1;
+    }
+
+    /* The theme's block cursor is drawn against $surface, which this app
+       does not paint — the row under the cursor has to be visible on the
+       terminal's own background, and the hover row has to say that clicking
+       is a thing you can do here. */
+    #settings-list > .option-list--option-highlighted {
+        background: #2d3b2d;
+        color: #ffffff;
+        text-style: bold;
+    }
+
+    #settings-list > .option-list--option-hover {
+        background: #26302f;
+    }
+
+    #settings-status {
+        height: 1;
+    }
+
+    #settings-edit {
+        height: 3;
+        border: solid #6a9955;
     }
     """
 
@@ -433,6 +938,7 @@ class AimandshootApp(App):
         self._plan_store = None  # injected by orchestrator via set_store()
         self._turn_summary = None  # injected by approvals via set_turn_data()
         self._session_config = None  # injected via set_session_config()
+        self._dashboard = None  # injected via set_dashboard()
         self._busy_op: str = "starting"
         self._busy_since: float = time.monotonic()
         self._ended = False  # run finished — transcript stays up until 'q'
@@ -445,7 +951,7 @@ class AimandshootApp(App):
         self._mode: str = "menu"
         self._confirm_kind: str = "replan"
         self._input_mode: str = "closed"
-        self._status_markup: str = "  [dim]Status:[/dim]  idle"
+        self._status_markup: str = "  [dim]status[/dim]  idle"
         self._plan_markup: str = "  [dim]No plan loaded yet.[/dim]"
         self._palette_matches: list = []  # commands currently shown in the palette
         self._commands = [
@@ -455,6 +961,7 @@ class AimandshootApp(App):
             ("/skip", "Skip current task"),
             ("/rollback", "Rollback last turn"),
             ("/pause", "Pause session"),
+            ("/settings", "Open the settings screen"),
             ("/model ", "Switch model: architect|builder <id>"),
             ("/effort ", "Set effort: low|medium|high"),
             ("/auto ", "Autonomy: on|off"),
@@ -463,26 +970,21 @@ class AimandshootApp(App):
         ]
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="workspace"):
-            with Vertical(id="left-pane"):
-                yield RichLog(id="transcript", markup=True, wrap=True)
-                yield Static(MENU_WAITING, id="menu-bar", markup=True)
-                yield PromptInput(placeholder=PROMPT_PLACEHOLDER, id="prompt-input")
-            with Vertical(id="right-pane"):
-                yield Static(self._status_markup, id="state-panel", markup=True)
-                yield Static(
-                    "  [dim]No session config attached.[/dim]",
-                    id="config-panel",
-                    markup=True,
-                )
+        yield Static(self._status_markup, id="status-bar", markup=True)
+        yield Transcript(id="transcript", markup=True, wrap=True)
+        yield Static(self._plan_markup, id="plan-band", markup=True)
+        yield Static("", id="config-bar", markup=True)
+        yield Static(MENU_WAITING, id="menu-bar", markup=True)
+        yield PromptInput(placeholder=PROMPT_PLACEHOLDER, id="prompt-input")
         yield OptionList(id="command-palette")
 
     def on_mount(self) -> None:
         global _app_instance
         _app_instance = self
-        self.query_one("#transcript", RichLog).border_title = "session"
-        self.query_one("#state-panel", Static).border_title = "state"
-        self.query_one("#config-panel", Static).border_title = "config"
+        self.query_one("#status-bar", Static).border_title = "status"
+        self.query_one("#transcript", Transcript).border_title = "session"
+        self.query_one("#plan-band", Static).border_title = "plan"
+        self.query_one("#config-bar", Static).border_title = "config"
         self.query_one("#prompt-input", PromptInput).display = False
         self._render_config()
         # 1s heartbeat keeps the busy indicator's elapsed time ticking.
@@ -490,8 +992,19 @@ class AimandshootApp(App):
         self._refresh_menu()
 
     # ------------------------------------------------------------------
-    # Injection (store / session config)
+    # Injection (store / session config / dashboard)
     # ------------------------------------------------------------------
+
+    def _base(self):
+        """The workspace screen.
+
+        `App.query_one` searches the *current* screen, which is the settings
+        or pager overlay whenever one is up — so anything that touches the
+        workspace while a modal is open (a transcript write from the
+        orchestrator thread, the 1s menu heartbeat, a settings change
+        refreshing the config band) must ask for the base screen by name.
+        """
+        return self.screen_stack[0]
 
     def set_store(self, store) -> None:
         """Inject the PlanStore so the TUI can write human notes directly."""
@@ -517,25 +1030,62 @@ class AimandshootApp(App):
         return None
 
     def set_session_config(self, config) -> None:
-        """Attach the live OrchestratorConfig (before app.run() — rendered on
-        mount; the config panel becomes interactive in a later phase)."""
+        """Attach the live OrchestratorConfig the settings screen edits."""
         self._session_config = config
 
+    def set_dashboard(self, dashboard) -> None:
+        """Attach the dashboard so a budget change reaches the status bar.
+
+        The dashboard copies `budget_limit` at construction; without this the
+        bar would keep measuring against the old ceiling while the engine
+        enforced the new one.
+        """
+        self._dashboard = dashboard
+
     def _render_config(self) -> None:
-        panel = self.query_one("#config-panel", Static)
+        bar = self._base().query_one("#config-bar", Static)
         cfg = self._session_config
         if cfg is None:
-            panel.update("  [dim]No session config attached.[/dim]")
+            bar.update("  [dim]No session config attached.[/dim]")
             return
-        rows = [
+        parts = [
             ("architect", getattr(cfg, "architect_model", "—")),
             ("builder", getattr(cfg, "builder_model", "—")),
             ("autonomy", getattr(cfg, "approval_mode", "—")),
             ("effort", getattr(cfg, "effort", "—")),
-            ("context", getattr(cfg, "context_depth", "—")),
+            ("ctx", getattr(cfg, "context_depth", "—")),
+            ("shell", getattr(cfg, "bash_sandbox", "—")),
         ]
-        lines = [f"  [dim]{label:<10}[/dim] {escape(str(value))}" for label, value in rows]
-        panel.update("\n".join(lines))
+        rendered = "   ".join(
+            f"[dim]{label}[/dim] {escape(str(value))}" for label, value in parts
+        )
+        bar.update(f"  {rendered}   [dim]·[/dim]  [cyan][c][/cyan] [dim]settings[/dim]")
+
+    def note_config_change(self, setting: _Setting, shown: str) -> None:
+        """Record a settings change in the transcript, and in the audit log
+        when it changes what the builder is allowed to do."""
+        self.transcript(
+            f"  [cyan]⚙ {escape(setting.label)} → {escape(shown)}[/cyan] "
+            f"[dim](applies next turn)[/dim]"
+        )
+        self._render_config()
+        if setting.key == "budget_limit" and self._dashboard is not None:
+            try:
+                self._dashboard.state.budget_limit = float(
+                    getattr(self._session_config, "budget_limit", 0.0)
+                )
+                self._dashboard.update_status()
+            except Exception:
+                pass
+        if setting.key in _SECURITY_KEYS:
+            store = self._get_store()
+            if store is not None:
+                try:
+                    store.append_audit(
+                        "config_change", {"setting": setting.key, "value": shown}
+                    )
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Thread-safe setters (called from orchestrator thread)
@@ -546,19 +1096,14 @@ class AimandshootApp(App):
 
     def _apply_plan(self, markup: str) -> None:
         self._plan_markup = markup
-        self._render_state_panel()
+        self._base().query_one("#plan-band", Static).update(markup)
 
     def set_status(self, markup: str) -> None:
         self.call_from_thread(self._apply_status, markup)
 
     def _apply_status(self, markup: str) -> None:
         self._status_markup = markup
-        self._render_state_panel()
-
-    def _render_state_panel(self) -> None:
-        self.query_one("#state-panel", Static).update(
-            f"{self._status_markup}\n\n{self._plan_markup}"
-        )
+        self._base().query_one("#status-bar", Static).update(markup)
 
     def set_summary(self, markup: str) -> None:
         """Turn summaries are transcript events in the workspace layout."""
@@ -576,7 +1121,7 @@ class AimandshootApp(App):
                 pass
 
     def _append_transcript(self, markup: str) -> None:
-        self.query_one("#transcript", RichLog).write(markup)
+        self._base().query_one("#transcript", Transcript).write(markup)
 
     def set_turn_data(self, summary) -> None:
         """Store the full TurnSummary so viewers (d/t) can render it."""
@@ -656,7 +1201,7 @@ class AimandshootApp(App):
 
     def _refresh_menu(self) -> None:
         try:
-            bar = self.query_one("#menu-bar", Static)
+            bar = self._base().query_one("#menu-bar", Static)
         except Exception:
             return
         if self._mode == "confirm":
@@ -673,7 +1218,7 @@ class AimandshootApp(App):
             elapsed = int(time.monotonic() - self._busy_since)
             bar.update(
                 f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]  ·  "
-                f"[dim]\\[/] command · [?] help[/dim]"
+                f"[dim][c] settings · \\[/] command · [?] help[/dim]"
             )
 
     # ------------------------------------------------------------------
@@ -764,13 +1309,35 @@ class AimandshootApp(App):
         self._mode = "menu"
         self._refresh_menu()
 
+    def _toggle_plan_band(self) -> None:
+        band = self._base().query_one("#plan-band", Static)
+        band.display = not band.display
+
+    def open_settings(self) -> None:
+        """Open the settings screen, or say why it cannot open."""
+        if self._session_config is None:
+            self.transcript("  [red]✖ no session config attached[/red]")
+            return
+        self.push_screen(SettingsScreen(self._session_config))
+
+    def on_click(self, event: events.Click) -> None:
+        """A click on the config band opens the full settings screen.
+
+        The band is a summary, and a summary you can see but not act on is
+        exactly the thing that made the old panel feel like a label.
+        """
+        widget = getattr(event, "widget", None)
+        if widget is not None and widget.id == "config-bar":
+            self.open_settings()
+            event.stop()
+
     # ------------------------------------------------------------------
     # Hotkey dispatch (prompt box closed, or focus elsewhere)
     # ------------------------------------------------------------------
 
     def _handle_hotkey(self, key: str, character: Optional[str] = None) -> bool:
         """Single-key actions. Returns True when the key was consumed."""
-        if isinstance(self.screen, PagerScreen):
+        if isinstance(self.screen, (PagerScreen, SettingsScreen)):
             return False
 
         if key == "question_mark" or character == "?":
@@ -791,6 +1358,18 @@ class AimandshootApp(App):
         if self._input_mode == "closed" and (key == "slash" or character == "/"):
             self._open_prompt("command", "/")
             return True
+
+        # Workspace keys work whether or not a decision is pending: reading
+        # the plan and changing a setting are not answers to the question on
+        # screen, and having to approve a turn first to reach them is how the
+        # config panel ended up being read-only in practice.
+        if self._input_mode == "closed":
+            if key == "c":
+                self.open_settings()
+                return True
+            if character == "P":
+                self._toggle_plan_band()
+                return True
 
         if self._ended:
             # The run is over: the only meaningful key is the way out.
@@ -860,12 +1439,12 @@ class AimandshootApp(App):
     # ------------------------------------------------------------------
 
     def on_key(self, event: events.Key) -> None:
-        if isinstance(self.screen, PagerScreen):
+        if isinstance(self.screen, (PagerScreen, SettingsScreen)):
             return
         if self.query_one("#prompt-input", PromptInput).has_focus:
             return  # PromptInput dispatches its own hotkeys
         if event.key in ("pageup", "pagedown"):
-            log = self.query_one("#transcript", RichLog)
+            log = self.query_one("#transcript", Transcript)
             if event.key == "pageup":
                 log.scroll_page_up()
             else:
@@ -886,7 +1465,7 @@ class AimandshootApp(App):
             self._palette_matches = [c for c in self._commands if c[0].startswith(val)]
             if self._palette_matches:
                 for cmd, desc in self._palette_matches:
-                    palette.add_option(f"{cmd:<10} [dim]{desc}[/dim]")
+                    palette.add_option(f"{cmd:<12} [dim]{desc}[/dim]")
             else:
                 palette.display = False
         else:
@@ -941,6 +1520,11 @@ class AimandshootApp(App):
         cmd_parts = note.split(" ", 1)
         cmd = cmd_parts[0].lower()
         args = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+
+        if cmd == "/settings":
+            self._close_prompt()
+            self.open_settings()
+            return
 
         # Session-config commands need no plan store.
         if cmd in ("/model", "/effort", "/auto", "/context"):

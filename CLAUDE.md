@@ -141,7 +141,7 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `providers/mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
 | `prompts/assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
 | `prompts/parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
-| `ui/tui.py` | Full-screen Textual TUI (plan, status, summary, menu, pagers) | `AimandshootApp`, `PagerScreen` |
+| `ui/tui.py` | Full-screen Textual TUI (horizontal bands, settings screen, pagers) | `AimandshootApp`, `SettingsScreen`, `PagerScreen`, `Transcript` |
 | `ui/dashboard.py` | Adapter bridging orchestrator → TUI panels | `Dashboard.*` |
 | `ui/approvals.py` | Human-in-the-loop approval gate | `request_approval()` |
 | `tools/base.py` | Shared types: ToolConfig, ToolResult, whitelist/blacklist | `whitelist_check()`, `size_check()`, `root_check()` |
@@ -328,6 +328,25 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   from `retry_exhausted`. Escape closes the box and leaves the decision pending. An always-on box
   also made every keystroke ambiguous — the same letter was text or a decision depending on
   whether the box happened to be empty.
+- **The UI queries the workspace screen by name, not `App.query_one`.** `App.query_one` searches
+  the *current* screen, which is `SettingsScreen` or `PagerScreen` whenever one is up — so
+  anything that touches the workspace while a modal is open (an orchestrator-thread transcript
+  write, the 1s menu heartbeat, a settings change refreshing the config band) goes through
+  `_base()`. `transcript()` swallows its own exceptions, so getting this wrong loses events
+  silently rather than raising.
+- **Every `SETTINGS` row must name a real `OrchestratorConfig` field.** The settings screen
+  writes with `setattr`, which happily creates a junk attribute on a typo: the row renders, the
+  change looks applied, and the engine goes on reading the field that actually exists. A test
+  asserts the whole list against a live config object. The screen can expose the *whole* config
+  because the engine re-reads `self.config` at the top of each turn — including
+  `_make_tool_config()` — so every field takes effect next turn with no plumbing. Dry run
+  (`sandbox`) is the one setting deliberately not persisted: it is something you switch on to
+  look at a turn, and writing it to `config.yaml` would silently disarm the next session.
+- **Transcript text must stay copyable.** Textual selects by asking the widget under the mouse
+  for the text under the selection, and `RichLog` does not implement `get_selection` — so a
+  plain `RichLog` makes the one widget holding every error message the one widget you cannot
+  copy from. `Transcript` implements it from the rendered strips; there is a test that fails if
+  the subclass is ever swapped back for the base class.
 - **An approve-note is written after `_finalise_turn`, never before.** `A` approves and attaches a
   note for the next turn; `_finalise_turn` calls `clear_human_note()` to drop the note the
   finished turn consumed, so a note written earlier is erased on its way out.
