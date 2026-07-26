@@ -1,34 +1,80 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aimandshoot"
 version = "0.1.0"
+description = "Structured episodic AI coding agent — Claude Opus plans, Claude Sonnet executes."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [
+    { name = "Christiano Fernandes", email = "christiano.developer05@gmail.com" },
+]
+keywords = ["ai", "agent", "claude", "anthropic", "llm", "code-generation", "tui", "coding-agent"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = [
     "anthropic>=0.40.0",
     "rich>=13.0",
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "textual>=0.60.0",
-    "google-auth>=2.0",
+    "questionary>=2.0",
+    # google-auth is NOT listed here — it is pulled in transitively by
+    # anthropic[vertex] and is only needed for the Vertex AI provider.
+    # See the [vertex] optional below.
 ]
 
 [project.optional-dependencies]
+# Install with: pip install "aimandshoot[vertex]"
 vertex = [
     "anthropic[vertex]>=0.40.0",
+    "google-auth>=2.0",
+]
+# Install with: pip install "aimandshoot[gemini]" — required for PROVIDER=google / vertex-gemini
+gemini = [
+    "google-genai>=1.0",
 ]
 dev = [
     "pytest>=8.0",
+    "pytest-mock>=3.0",
+    "ruff>=0.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/christiano-developer/aimandshoot"
+Repository = "https://github.com/christiano-developer/aimandshoot"
+Issues = "https://github.com/christiano-developer/aimandshoot/issues"
+Changelog = "https://github.com/christiano-developer/aimandshoot/blob/main/CHANGELOG.md"
 
 [project.scripts]
 aimandshoot = "aimandshoot.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["aimandshoot*"]
+where = ["src"]
 
 [tool.setuptools.package-data]
 aimandshoot = ["config.yaml"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.ruff.lint]
+# Default rule set (E4, E7, E9, F). Expand (e.g. add "I", "B", "UP")
+# once the existing codebase is lint-clean — see AI_LOG.md deferred backlog.

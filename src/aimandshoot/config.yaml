@@ -1,0 +1,73 @@
+# aimandshoot configuration
+# All values have sensible defaults — override as needed per project.
+
+# Models — architect plans, builder executes.
+# These Anthropic defaults are provider-aware: with PROVIDER=google they are
+# automatically swapped for gemini-3.1-pro-preview / gemini-3.5-flash.
+# Set both to the same model for single-model operation.
+architect_model: claude-opus-4-6
+builder_model: claude-sonnet-4-6
+
+# Budget (USD)
+budget_limit: 10.00
+alert_threshold: 7.00
+
+# Approval
+approval_mode: manual # manual | auto
+opus_always_manual: true # Opus plan updates always require manual approval
+
+# Effort — how hard each model call works (also tunable live in the TUI):
+#   low    → 2048 output tokens
+#   medium → 8192 output tokens
+#   high   → 16384 output tokens + extended thinking
+effort: medium
+
+# Context depth — how many recent completed-turn records ride with each
+# prompt (1 = just the last outcome; also tunable live in the TUI).
+context_depth: 1
+
+# Token limits — uncomment to override the effort preset's output cap.
+# max_output_tokens: 4096
+
+# Test runner
+test_command: "python -m pytest tests/ -x -q"
+test_required: false # false = warn but don't block on test failure
+
+# File safety
+whitelist: [] # empty = allow all paths (add dirs to restrict)
+max_file_bytes: 1000000 # 1MB — writes above this require confirmation
+max_retries: 3 # escalate to Opus after this many failures
+
+# Shell policy — DENY BY DEFAULT. A command runs only when every segment of it
+# starts with an entry below; anything else is refused and the reason is fed
+# back to the builder, which corrects itself within the turn.
+#
+# Note the inverted convention: unlike `whitelist`, `bash_allow: []` means
+# "no shell at all", and commenting the key out takes the built-in default
+# (test/build runners + read-only inspection — see tools/run_bash.py).
+# Secrets, the plan store and paths outside the project are refused even for
+# allowed commands, and `$(…)`, backticks and `&` are never permitted.
+#
+# This bounds blast radius; it is not a sandbox. `npm test` still runs
+# whatever package.json says.
+#
+# bash_allow:
+#   - "npm test"
+#   - "npm run"
+#   - "pytest"
+#   - "git status"
+
+# Kernel confinement for those commands (macOS seatbelt; no Linux backend yet).
+# The allowlist bounds WHICH commands run; it cannot bound what they DO, since
+# `npm test` runs whatever package.json says. Confinement denies network and
+# writes outside the project at the syscall, so both layers are kept.
+#
+# NOTE: unrelated to `sandbox`, which is dry-run mode.
+#   auto    → confine when a backend exists, warn once when it does not
+#   require → refuse to run any command without a backend (fail closed)
+#   off     → allowlist only
+bash_sandbox: auto
+bash_network: false # confined commands cannot reach the network
+
+# Dashboard
+dashboard_enabled: true

@@ -1,11 +1,13 @@
 # Secrets — never commit
 .env
+.env.aas
 
 # Python runtime
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.ruff_cache/
 
 # Virtual environment
 .venv/
@@ -24,5 +26,6 @@ build/
 plans/
 outcomes/
 
-
-migrate_to_package.py
+# Local AI-development logs (session memory for the dev loop — not published)
+AGENTS.md
+AI_LOG.md
