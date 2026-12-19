@@ -20,6 +20,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # The Linux shell-confinement tests run real commands under bubblewrap
+      # and skip without it. Ubuntu 24.04 runners restrict unprivileged user
+      # namespaces through AppArmor, which stops bwrap; lifting that here is
+      # what lets those tests run instead of skipping.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       # Installing the package (not just deps) also smoke-tests packaging.
       - name: Install
         run: pip install -e ".[dev]"

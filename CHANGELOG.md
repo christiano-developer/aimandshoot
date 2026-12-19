@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Builder shell commands are now confined on Linux too, with bubblewrap.** The same policy as
+  macOS: no network (own network namespace, and `/run` hidden so socket paths like
+  `/run/docker.sock` are unreachable), no writes outside the project root, `plans/` and
+  `.aimandshoot/` read-only, private tmpfs `/tmp`, and credential directories in `$HOME` plus
+  `.env*`/`*.pem`/`*.key`/`id_rsa*`/`.netrc` files made unreadable. `--cap-drop ALL` keeps a
+  command started by root from reading through those mounts, and `--die-with-parent` takes the
+  whole process tree down on a timeout. The backend is detected by running one real confined
+  command, so a bwrap blocked by Ubuntu 24.04's AppArmor user-namespace restriction reports
+  itself unavailable, with the fix, instead of failing every command; `bash_sandbox: require`
+  fails closed on it.
+
+  **Differences from macOS, stated plainly.** Mounts name paths and cannot match a pattern, so
+  secret files are found by scanning the project (dependency and VCS directories pruned), the top
+  level of `$HOME` and `~/.config`, when each command starts; a secret elsewhere on the machine is
+  readable, though not sendable while network is denied. A protected path that does not exist
+  yet is not protected, because mounting over it would create it on the host.
+
 - **Builder shell commands now run under kernel confinement (macOS seatbelt).** The allowlist
   added below bounds *which* commands run; it cannot bound what they *do*, because `npm test`
   runs whatever `package.json` says and `sh -c '…'` hides its work from analysis entirely.
@@ -31,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no Linux backend yet: `bubblewrap` is the right answer but could not be verified from the
   machine this was written on, and a confinement path that silently confines nothing is worse
   than an honest "unconfined" — so Linux reports no backend and `require` refuses to run.
+  *(Superseded by the bubblewrap entry above.)*
 - **`run_bash` is now deny-by-default.** A live run executed
   `open -a "Google Chrome" index.html` with `approval_mode: manual` set, because approval
   gates the *turn*, not the tool calls inside it — by the time the human sees Approve/Reject
@@ -100,6 +118,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a widget toolkit's furniture rather than a terminal tool.
 
 ### Fixed
+- `run_bash` refused `&&` chains and `2>&1` redirects as if they were `&` backgrounding — the
+  pattern matched the second `&` of every `&&` and the `&` of every fd duplication, so
+  `pytest 2>&1` and `npm run build && npm test` never ran. Only a lone `&` is refused now
+  (`&>` still is: under `/bin/sh` it backgrounds).
 - **A task typed with `/do` while a turn is running is no longer destroyed.** `/do` wrote
   `plans/current_task.md` from the UI thread; the turn that was finishing then rewrote the
   same file — with the model's next task, the next open subplan task, or nothing at all when
