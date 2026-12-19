@@ -60,6 +60,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   These bound blast radius; they are not a sandbox. `npm test` still runs whatever
   `package.json` says.
 
+### Added
+- **The builder can save notes and fetch them back in later turns and runs.** Every turn
+  starts cold, so a finding ("missing ids map to 404 in api.py") used to be rediscovered by
+  re-reading files each turn. Two builder tools now keep such findings: `save_context`
+  (key, content, optional tags and a linked file; `delete: true` removes it) and
+  `fetch_context` (one note by key, a word search, or the index). Notes live in
+  `.aimandshoot/context.json`, which the model cannot write to directly, so the limits hold:
+  100 notes, 4,000 characters each, 120,000 in total. A save past a limit is refused and
+  names the least-recently-used keys, nothing is evicted silently, and content that looks
+  like a credential is refused. A note linked to a file is marked stale once that file
+  changes. Notes saved in a turn that is rejected or rolled back are undone with its files.
+  Each builder prompt carries a short `<saved_context>` index (budgeted, in the uncached
+  block). `context_notes: false` (an `OrchestratorConfig` field) turns the tools off.
+
+### Changed
+- **A builder turn resends less.** The tool-use conversation is resent in full on every tool
+  step, so each file read and test run was paid for again on every later call. The engine
+  now answers a re-read of a file the model already holds unchanged (from an earlier read,
+  or its own `write_file`) with a one-line pointer, and caps `list_files` output at 8,000
+  characters. It also works out which earlier results are out of date (a file read again
+  or rewritten, a command run again) or over the turn's budget (`context_budget_tokens`,
+  default 16,000), and elides them in batches, through a `compact_tool_results` method the
+  conversation offers. `ModelConversation` does not offer it yet, so until the provider
+  layer adds it, only the repeat-read pointer and the listing cap take effect. Every turn
+  writes a `context_usage` event to `audit.jsonl` (calls, characters sent, characters avoided,
+  re-reads served, results elided) and a one-line summary to the transcript.
+
 ### Changed
 - **Plan updates are structured output, not scraped XML (roadmap Phase 2).** The builder now
   ends each turn by calling a `submit_turn` tool, and the architect plans with `submit_plan` /

@@ -134,6 +134,8 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `engine/sandbox.py` | Dry-run mode + Ctrl+C interrupt handling | `handle_interrupt()` |
 | `engine/tests_runner.py` | Auto-test runner + retry budget manager | `run_tests()`, `record_failure()` |
 | `engine/workers.py` | Parallel Sonnet worker coordination (infra, not wired in) | `run_parallel()`, `check_conflicts()` |
+| `engine/context.py` | Keeps one builder turn's conversation lean: repeat-read pointers, superseded/over-budget elision, usage accounting | `TurnContext`, `read_result()`, `apply()` |
+| `engine/context_store.py` | Notes the builder saves/fetches across turns and runs (`save_context` / `fetch_context`) | `ContextStore`, `CONTEXT_TOOL_SCHEMAS` |
 | `state/plan_store.py` | All filesystem I/O for plan state (sole source of truth) | `PlanStore.*` — read/write master_plan, subplans, session, audit |
 | `state/snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
 | `state/audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
@@ -174,7 +176,8 @@ project-root/
 │   └── snapshots/turn_NNNN/ # Pre-edit file backups for rollback
 ├── .aimandshoot/
 │   ├── session.json         # Session state: turn, cost, retry counts
-│   └── audit.jsonl          # Append-only event log (every model call, file write)
+│   ├── audit.jsonl          # Append-only event log (every model call, file write)
+│   └── context.json         # Builder's saved notes (save_context) — survives runs and new goals
 ├── AGENTS.md                # Agent-maintained milestone log (one line per completed phase)
 ├── AI_LOG.md                # Agent-maintained per-turn log (outcome/files/verification, newest first)
 ├── .env.aas                 # Provider credentials (written by configure/wizard, gitignored)
@@ -194,7 +197,10 @@ project-root/
 4. Tool loop: each model-requested call (`read_file`, `list_files`, `write_file`,
    `str_replace`, `run_bash`) is executed by `_run_builder_tool()` under the safety guards;
    results — including rejection reasons — go back to the model, which self-corrects
-   mid-turn. Iteration cap (`_MAX_TOOL_ITERATIONS`) + in-loop budget enforcement; a failed
+   mid-turn. `TurnContext` (engine/context.py) shapes those results: an unchanged re-read
+   gets a pointer, and out-of-date / over-budget results are elided through the
+   conversation's `compact_tool_results` hook when it has one. `save_context` /
+   `fetch_context` are dispatched by `_run_context_tool()`. Iteration cap (`_MAX_TOOL_ITERATIONS`) + in-loop budget enforcement; a failed
    turn rolls back its unapproved writes.
 5. The builder finishes by calling `submit_turn`; `parse_turn_submission()` validates it against
    its schema and builds the `ParsedResponse`. An invalid submission goes back as a tool error
@@ -215,6 +221,15 @@ invalid submission (`_architect_submission`).
 
 - **Stateless between turns**: all state in the filesystem; the process can crash and resume.
 - **Per-turn prompt distillation**: every prompt assembled fresh from the plan store, kept under ~6K tokens.
+- **Within-turn context is managed, across-turn context is saved.** The tool-use conversation
+  is resent on every tool step, so it is the part that grows. The engine decides what the
+  model no longer needs (`engine/context.py`) but never edits provider history itself: it
+  hands replacements to `convo.compact_tool_results()`, feature-detected. Elisions are
+  batched, because each history rewrite invalidates a provider prompt cache from that point;
+  a read followed only by `str_replace` is kept, because eliding it forces a re-read before
+  the next edit. Every elision leaves a pointer saying what was there and how to get it back.
+  Across turns, findings go in the builder's notes (`engine/context_store.py`), not in a
+  longer prompt.
 - **Prompt caching**: 3-block split (stable / per-phase / per-turn) for the Anthropic cache API.
 - **Native tool-use editing**: the builder reads and edits files via provider-native tool calls
   (`tools/schemas.py` declarations, `ModelConversation` loop) — it fetches exactly the context it
@@ -381,7 +396,8 @@ invalid submission (`_architect_submission`).
 - **Adding a tool**: create `tools/new_tool.py` using `ToolConfig`/`ToolResult`; call `whitelist_check()`
   for writes, `root_check()` for reads, `resolve()` for paths; declare it in
   `tools/schemas.py` (`BUILDER_TOOL_SCHEMAS`) and dispatch it in
-  `engine/orchestrator._run_builder_tool()`.
+  `engine/orchestrator._run_builder_tool()`. Report its result to the turn's `TurnContext`
+  (`other_result()` at least) so the usage accounting and budget see it.
 - **Adding a CLI command**: add a handler in `cli.py`, register it in `build_parser()` subparsers and the
   `dispatch` dict in `main()`.
 - **Changing prompt structure**: edit `prompts/assembler.py` section budgets + `_render_sections()` order;
