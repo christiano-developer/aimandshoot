@@ -14,12 +14,13 @@ Output format (seven XML sections):
     <current_task>  ... precise task definition from Opus        </current_task>
     <lookahead>     ... next 2-3 pending tasks for orientation   </lookahead>
     <constraints>   ... stack rules, hard limits, coding standards </constraints>
+    <saved_context> ... index of notes saved with save_context     </saved_context>
     <human_note>    ... optional human steering note             </human_note>
 
 Prompt caching split:
     Cached block 1 (stable):      role_header + project_context + master_plan + constraints
     Cached block 2 (per-phase):   current_subplan
-    Dynamic (per-turn):           last_outcome + current_task + lookahead + human_note
+    Dynamic (per-turn):           last_outcome + current_task + lookahead + saved_context + human_note
 
 Token counting uses a simple word-based heuristic (1 token ≈ 4 chars).
 This avoids a tiktoken dependency while staying accurate enough for budget
@@ -54,6 +55,21 @@ BUDGET_PROJECT_CONTEXT = 200
 BUDGET_LOOKAHEAD = 150
 # Older completed-turn records (context depth > 1) — on top of the soft total.
 BUDGET_RECENT_HISTORY = 500
+# Index of saved-context notes (engine/context_store.py) — on top of the soft
+# total, and only present when the save/fetch tools are offered.
+BUDGET_SAVED_CONTEXT = 300
+
+_SAVED_CONTEXT_HELP = (
+    "Notes saved by earlier turns and runs. fetch_context(key) returns one in "
+    "full; save_context records what later turns should not have to "
+    "rediscover (what a file is for, decisions, gotchas). A stale note's file "
+    "changed after it was saved."
+)
+_SAVED_CONTEXT_EMPTY = (
+    "No notes saved yet. Use save_context to record what later turns should "
+    "not have to rediscover (what a file is for, decisions, gotchas) — every "
+    "turn starts without this turn's tool results."
+)
 
 # Minimum section sizes — sections below this are kept whole, never truncated
 MIN_SECTION_TOKENS = 50
@@ -170,11 +186,15 @@ class AssemblerConfig:
     budget_project_context: int = BUDGET_PROJECT_CONTEXT
     budget_lookahead: int = BUDGET_LOOKAHEAD
     budget_recent_history: int = BUDGET_RECENT_HISTORY
+    budget_saved_context: int = BUDGET_SAVED_CONTEXT
     extra_constraints: str = ""  # appended to DEFAULT_CONSTRAINTS
     # Context depth: how many recent completed-turn records ride with the
     # prompt. 1 = just last_outcome (the default); N > 1 adds the N-1 records
     # before it as a recent_history section in the dynamic (uncached) block.
     recent_turns: int = 1
+    # Saved-context index: None = the save/fetch tools are not offered (no
+    # section at all); a list of index lines (possibly empty) = they are.
+    saved_context_index: Optional[list] = None
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +323,18 @@ def assemble_prompt(
     if hn_cut:
         truncated.append("human_note")
 
+    saved_context = ""
+    if config.saved_context_index is not None:
+        lines = list(config.saved_context_index)
+        raw = (
+            _SAVED_CONTEXT_HELP + "\n" + "\n".join(lines)
+            if lines
+            else _SAVED_CONTEXT_EMPTY
+        )
+        saved_context, sc_cut = _truncate(raw, config.budget_saved_context)
+        if sc_cut:
+            truncated.append("saved_context")
+
     # ── Build cache split ──────────────────────────────────────────────
     # ⚠ Ordering is load-bearing for BOTH providers' caching:
     #   Anthropic — each block below gets an explicit cache_control breakpoint.
@@ -333,6 +365,7 @@ def assemble_prompt(
         "last_outcome",
         "current_task",
         "lookahead",
+        "saved_context",
         "human_note",
     ]
     dynamic_sections = {
@@ -340,6 +373,7 @@ def assemble_prompt(
         "last_outcome": last_outcome,
         "current_task": current_task,
         "lookahead": lookahead,
+        "saved_context": saved_context,
         "human_note": human_note,
     }
     dynamic_text = _render_sections("", dynamic_sections, order=dynamic_order)
@@ -367,6 +401,7 @@ def assemble_prompt(
         "last_outcome": last_outcome,
         "current_task": current_task,
         "lookahead": lookahead,
+        "saved_context": saved_context,
         "constraints": constraints,
         "human_note": human_note,
     }
