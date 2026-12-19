@@ -31,8 +31,9 @@ captured.
 
 **And then the kernel.** The allowlist cannot bound what an allowed command
 *does* — `npm test` runs whatever `package.json` says. So the command is also
-executed under `tools/confinement.py`, which denies network and writes outside
-the project at the kernel level. The two are complementary, not redundant: the
+executed under `tools/confinement.py` (seatbelt on macOS, bubblewrap on
+Linux), which denies network and writes outside the project at the kernel
+level. The two are complementary, not redundant: the
 kernel judges capability, the allowlist judges intent. `rm -rf src/` uses no
 forbidden capability and would still destroy the project; only the allowlist
 stops that. Neither layer subsumes the other, so both stay.
@@ -40,6 +41,7 @@ stops that. Neither layer subsumes the other, so both stay.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import subprocess
@@ -116,7 +118,13 @@ _SEGMENT_SPLIT = re.compile(r"\s*(?:\|\||&&|;|\||\n)\s*")
 
 # A trailing `&` backgrounds the process, which then outlives the timeout —
 # `open -a "Google Chrome" &` is precisely the failure this module exists for.
-_BACKGROUNDING = re.compile(r"&\s*$|&\s*(?=[^&])")
+#
+# A lone `&` only: not either half of `&&` (a chain the segment split already
+# judges) and not the `&` of an fd duplication like `2>&1` or `<&0`. The first
+# version matched the second `&` of every `&&` and the `&` of every `2>&1`, so
+# `pytest 2>&1` and `npm run build && npm test` were refused as backgrounding.
+# `&>` stays refused: under /bin/sh (dash) `cmd &> f` is `cmd &` then `> f`.
+_BACKGROUNDING = re.compile(r"(?<![&<>])&(?!&)")
 
 
 def _is_dangerous(command: str) -> str | None:
@@ -324,7 +332,11 @@ def run_bash(
     argv = None
     profile_path = None
     if config.bash_sandbox != "off":
-        profile_path = Path(tempfile.mkstemp(suffix=".sb", prefix="aimandshoot-")[1])
+        # Scratch file the backend needs (seatbelt profile / bwrap decoy),
+        # deleted in the `finally` below.
+        fd, name = tempfile.mkstemp(prefix="aimandshoot-")
+        os.close(fd)
+        profile_path = Path(name)
         argv = wrap_command(
             command,
             config.root,
