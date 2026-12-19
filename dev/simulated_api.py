@@ -361,8 +361,15 @@ class _Messages:
         messages = kwargs.get("messages") or []
         prompt = _flatten(messages[0].get("content")) if messages else ""
 
-        if "tools" not in kwargs:
-            # Architect: single-shot planning or replanning.
+        tool_names = {
+            t.get("name") if isinstance(t, dict) else getattr(t, "name", None)
+            for t in (kwargs.get("tools") or [])
+        }
+        if "tools" not in kwargs or tool_names & {"submit_plan", "submit_replan"}:
+            # Architect: single-shot planning or replanning. Since plan updates
+            # became structured output the architect is offered submit_plan /
+            # submit_replan; answering in text exercises the engine's legacy
+            # XML fallback, which still applies the plan.
             if "Replan trigger" in prompt:
                 return _text_response(prompt, _replan_xml(prompt))
             if "Decompose" in prompt:
