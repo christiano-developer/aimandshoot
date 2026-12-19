@@ -22,6 +22,7 @@ process with no loss of context.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -84,7 +85,14 @@ from .tests_runner import (
     reset_retry,
     run_tests,
 )
-from ..tools.base import ToolConfig
+from ..tools.base import ToolConfig, resolve as resolve_tool_path, root_check
+from .context import DEFAULT_BUDGET_TOKENS, TurnContext
+from .context_store import (
+    CONTEXT_TOOL_NAMES,
+    CONTEXT_TOOL_SCHEMAS,
+    ContextStore,
+    ContextStoreError,
+)
 from ..tools.list_files import list_files
 from ..tools.read_file import read_file
 from ..tools.run_bash import run_bash
@@ -116,6 +124,18 @@ def _rejection_message(err: StructuredOutputError) -> str:
     lines = [f"{err.tool} rejected — fix these and call {err.tool} again:"]
     lines += [f"- {p}" for p in err.problems]
     return "\n".join(lines)
+
+
+def _response_chars(response) -> int:
+    """Chars a model response leaves in the conversation history: its text
+    plus every tool call's input (a write_file's content stays there too)."""
+    total = len(getattr(response, "text", "") or "")
+    for tc in getattr(response, "tool_calls", None) or []:
+        try:
+            total += len(json.dumps(tc.input or {}))
+        except (TypeError, ValueError):
+            total += len(str(tc.input))
+    return total
 
 
 def _checkbox_tasks(text: str) -> list:
@@ -204,6 +224,8 @@ class OrchestratorConfig:
         bash_allow: Optional[list] = None,
         bash_sandbox: str = "auto",
         bash_network: bool = False,
+        context_budget_tokens: int = DEFAULT_BUDGET_TOKENS,
+        context_notes: bool = True,
     ):
         self.root = Path(root)
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -236,6 +258,12 @@ class OrchestratorConfig:
         # above, which is dry-run mode — see tools/confinement.py.
         self.bash_sandbox = bash_sandbox
         self.bash_network = bash_network
+        # Context management (engine/context.py, engine/context_store.py).
+        # context_budget_tokens: estimated tokens a builder turn may resend
+        # before its oldest large tool results are elided. context_notes:
+        # offer the builder save_context / fetch_context.
+        self.context_budget_tokens = context_budget_tokens
+        self.context_notes = context_notes
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +282,16 @@ class Orchestrator:
             enabled=config.dashboard_enabled,
         )
         self._files_written_this_turn: list[str] = []
+        # Notes the builder saves and fetches across turns and runs. A note
+        # may only link to a file the read tool could read.
+        self.context_store = ContextStore(
+            config.root,
+            path_guard=lambda p: root_check(
+                SimpleNamespace(root=Path(config.root)), p
+            ),
+        )
+        # Bookkeeping for the current builder turn's conversation.
+        self._turn_ctx = TurnContext(config.context_budget_tokens)
         # Doublings applied to the output cap after truncated responses;
         # reset to 0 on the next successfully parsed response.
         self._output_token_boost: int = 0
@@ -672,6 +710,8 @@ class Orchestrator:
         """Execute one Sonnet turn. Returns True to continue, False to stop."""
         turn = self.store.increment_turn()
         self._files_written_this_turn = []
+        self.context_store.begin_turn()
+        self._turn_ctx = ctx = TurnContext(self.config.context_budget_tokens)
 
         task_name = self._get_task_name()
         retry_status = get_retry_status(self.store, task_name, self.config.max_retries)
@@ -697,6 +737,9 @@ class Orchestrator:
         assembler_cfg = AssemblerConfig(
             extra_constraints=retry_ctx or "",
             recent_turns=self.config.context_depth,
+            saved_context_index=(
+                self.context_store.index_lines() if self.config.context_notes else None
+            ),
         )
         assembled = assemble_prompt(self.store, role="sonnet", config=assembler_cfg)
 
@@ -712,18 +755,22 @@ class Orchestrator:
         submit_problems: list = []
         try:
             router_cfg = self._router_config()
-            router_cfg.tools = builder_tool_schemas(self.config.bash_allow) + [
-                SUBMIT_TURN_TOOL
-            ]
+            router_cfg.tools = (
+                builder_tool_schemas(self.config.bash_allow)
+                + (list(CONTEXT_TOOL_SCHEMAS) if self.config.context_notes else [])
+                + [SUBMIT_TURN_TOOL]
+            )
             convo = ModelConversation(
                 self.config.builder_model,
                 config=router_cfg,
                 api_key=self.config.api_key,
             )
-            response = convo.start(
-                assembled.dynamic_text or assembled.text,
-                cached_blocks=assembled.cached_blocks,
+            opening = assembled.dynamic_text or assembled.text
+            response = convo.start(opening, cached_blocks=assembled.cached_blocks)
+            ctx.on_prompt(
+                len(opening) + sum(len(b) for b in (assembled.cached_blocks or []))
             )
+            ctx.on_model_output(_response_chars(response))
             self._record_builder_call(turn, response)
 
             iterations = 0
@@ -749,6 +796,7 @@ class Orchestrator:
                             results[id(tc)] = ToolResultMessage(
                                 tc.id, tc.name, _rejection_message(e), is_error=True
                             )
+                            ctx.other_result(tc.id, tc.name, results[id(tc)].output)
                     else:
                         self._audit_structured(SUBMIT_TURN, "structured")
                         break
@@ -759,7 +807,12 @@ class Orchestrator:
                         "\n\n[Tool budget for this turn is exhausted — call "
                         "submit_turn now, no more file tool calls.]"
                     )
+                # Elide superseded / over-budget results already in the
+                # conversation (only where the conversation supports it).
+                ctx.apply(convo)
                 response = convo.send_tool_results(ordered)
+                ctx.on_results_sent()
+                ctx.on_model_output(_response_chars(response))
                 self._record_builder_call(turn, response)
                 # A runaway tool loop must not burn the session budget
                 # silently between the per-turn checks in the main loop.
@@ -794,6 +847,18 @@ class Orchestrator:
             self.dashboard.print(f"[red]Router error: {e}[/red]")
             self._discard_unapproved_writes()
             return True
+
+        usage = ctx.usage.as_dict()
+        self.store.append_audit("context_usage", {"turn": turn, **usage})
+        if usage["model_calls"] > 1:
+            avoided = (
+                f", ~{usage['est_tokens_avoided']:,} avoided"
+                if usage["est_tokens_avoided"] else ""
+            )
+            self.dashboard.print(
+                f"[dim]context: {usage['model_calls']} builder calls, "
+                f"~{usage['est_tokens_resent']:,} tokens sent{avoided}[/dim]"
+            )
 
         if parsed is None and response.tool_calls:
             if submit_problems and self._is_truncated(response):
@@ -1164,21 +1229,34 @@ class Orchestrator:
             operation=f"builder tool: {name} {path_str}".strip()
         )
 
+        ctx = self._turn_ctx
+
+        if name in CONTEXT_TOOL_NAMES:
+            return self._run_context_tool(tc, turn)
+
         if name == "read_file":
             res = read_file(path_str, tool_cfg)
             output = res.output if res.ok else (res.error or "read failed")
             if res.ok and len(output) > self._TOOL_READ_CAP:
                 output = output[: self._TOOL_READ_CAP] + "\n[... truncated ...]"
+            if res.ok:
+                output = ctx.read_result(
+                    tc.id,
+                    str(res.metadata.get("path") or path_str),
+                    output,
+                    display=path_str,
+                )
+            else:
+                ctx.other_result(tc.id, name, output, path_str)
             return ToolResultMessage(tc.id, name, output, is_error=not res.ok)
 
         if name == "list_files":
             res = list_files(path_str, tool_cfg)
-            return ToolResultMessage(
-                tc.id,
-                name,
-                res.output if res.ok else (res.error or "list failed"),
-                is_error=not res.ok,
+            output = (
+                ctx.cap_listing(res.output) if res.ok else (res.error or "list failed")
             )
+            ctx.other_result(tc.id, name, output, path_str)
+            return ToolResultMessage(tc.id, name, output, is_error=not res.ok)
 
         if name == "run_bash":
             command = str(args.get("command", "") or "")
@@ -1209,13 +1287,12 @@ class Orchestrator:
                 self.dashboard.print(f"[dim]run_bash: {command[:80]}[/dim]")
             tail = (res.output or "")[-self._TOOL_OUTPUT_TAIL:]
             if res.ok:
-                return ToolResultMessage(tc.id, name, tail or "(no output)")
-            return ToolResultMessage(
-                tc.id,
-                name,
-                ((res.error or "command failed") + "\n" + tail).strip(),
-                is_error=True,
-            )
+                out = tail or "(no output)"
+                ctx.bash_result(tc.id, command, out)
+                return ToolResultMessage(tc.id, name, out)
+            out = ((res.error or "command failed") + "\n" + tail).strip()
+            ctx.bash_result(tc.id, command, out)
+            return ToolResultMessage(tc.id, name, out, is_error=True)
 
         if name in ("write_file", "str_replace"):
             before = ""
@@ -1235,9 +1312,9 @@ class Orchestrator:
                 res = str_replace(path_str, old_str, new_str, tool_cfg)
                 after = before.replace(old_str, new_str, 1)
             if res.ok and self.config.sandbox:
-                return ToolResultMessage(
-                    tc.id, name, f"OK (sandbox — {path_str} not written)."
-                )
+                out = f"OK (sandbox — {path_str} not written)."
+                ctx.other_result(tc.id, name, out, path_str)
+                return ToolResultMessage(tc.id, name, out)
             if res.ok:
                 self._files_written_this_turn.append(path_str)
                 file_diffs.append(make_file_diff(path_str, before, after))
@@ -1246,19 +1323,82 @@ class Orchestrator:
                     {"turn": turn, "files": [path_str], "action": name},
                 )
                 self.dashboard.print(f"[dim]{name}: {path_str} ✓[/dim]")
-                return ToolResultMessage(
-                    tc.id, name, f"OK — {name} applied to {path_str}."
+                out = f"OK — {name} applied to {path_str}."
+                ctx.write_result(
+                    tc.id,
+                    name,
+                    str(resolve_tool_path(tool_cfg, path_str)),
+                    out,
+                    content_after=after,
                 )
+                return ToolResultMessage(tc.id, name, out)
             error = res.error or f"{name} failed"
             log.warning("%s %s rejected: %s", name, path_str, error)
             self.dashboard.print(f"[red]{name} {path_str} rejected: {error}[/red]")
+            ctx.other_result(tc.id, name, error, path_str)
             return ToolResultMessage(tc.id, name, error, is_error=True)
 
-        return ToolResultMessage(tc.id, name, f"Unknown tool '{name}'.", is_error=True)
+        out = f"Unknown tool '{name}'."
+        ctx.other_result(tc.id, name, out)
+        return ToolResultMessage(tc.id, name, out, is_error=True)
+
+    def _run_context_tool(self, tc, turn: int) -> ToolResultMessage:
+        """save_context / fetch_context — the builder's notes across turns.
+
+        Refusals (bad key, over a limit, secret-looking content) come back as
+        is_error results naming the fix, like every other tool."""
+        name = tc.name
+        args = tc.input or {}
+        key = str(args.get("key", "") or "")
+        ctx = self._turn_ctx
+        if not self.config.context_notes:
+            out = f"{name} is disabled for this project."
+            ctx.other_result(tc.id, name, out)
+            return ToolResultMessage(tc.id, name, out, is_error=True)
+        try:
+            if name == "save_context":
+                if args.get("delete"):
+                    out = self.context_store.delete(key)
+                    action = "delete"
+                else:
+                    tags = args.get("tags")
+                    out = self.context_store.save(
+                        key,
+                        str(args.get("content", "") or ""),
+                        turn=turn,
+                        tags=tags if isinstance(tags, list) else None,
+                        path=str(args.get("path") or "") or None,
+                    )
+                    action = "save"
+                    ctx.usage.notes_saved += 1
+            else:
+                out = self.context_store.fetch(
+                    key=key or None,
+                    query=str(args.get("query", "") or "") or None,
+                    turn=turn,
+                )
+                action = "fetch"
+                ctx.usage.notes_fetched += 1
+        except ContextStoreError as e:
+            self.store.append_audit(
+                "context", {"turn": turn, "action": name, "key": key, "verdict": "refused"}
+            )
+            ctx.other_result(tc.id, name, str(e))
+            return ToolResultMessage(tc.id, name, str(e), is_error=True)
+        self.store.append_audit(
+            "context",
+            {"turn": turn, "action": action, "key": key, "verdict": "ok",
+             "chars": len(out)},
+        )
+        self.dashboard.print(f"[dim]{name}: {key or args.get('query') or 'index'}[/dim]")
+        ctx.other_result(tc.id, name, out, key)
+        return ToolResultMessage(tc.id, name, out)
 
     def _discard_unapproved_writes(self) -> None:
         """Roll back files written during a failed turn — changes may only
-        stay on disk once the human has approved them."""
+        stay on disk once the human has approved them. Notes saved during the
+        turn are undone with them: they may describe exactly those writes."""
+        self.context_store.rollback_turn()
         if self._files_written_this_turn:
             self.dashboard.print(
                 "[dim]Rolled back this turn's unapproved file changes.[/dim]"
@@ -1432,6 +1572,8 @@ class Orchestrator:
         tests_passed: Optional[bool] = None,
         decision: str = "approve",
     ) -> None:
+        # The turn is approved: its saved notes stay.
+        self.context_store.commit_turn()
         session = self.store.read_session()
         active_phase = session.get("active_phase", 1)
         phase_was_complete = self._phase_tasks_complete(active_phase)
@@ -1722,6 +1864,7 @@ class Orchestrator:
         self.dashboard.session_ended(f"Run stopped — {message}")
 
     def _rollback_current_turn(self) -> None:
+        self.context_store.rollback_turn()
         try:
             rollback_last(self.store)
         except RollbackError:
