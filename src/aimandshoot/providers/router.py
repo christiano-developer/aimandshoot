@@ -12,31 +12,46 @@ Vertex AI auth uses Google Application Default Credentials (ADC).
 Run once on your machine: gcloud auth application-default login
 No API key needed for Vertex.
 
-Models:
-    SONNET = "claude-sonnet-4-6"
-    OPUS   = "claude-opus-4-6"
-    GEMINI_3_5_FLASH = "gemini-3.5-flash"
-    GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
+Models (defaults per provider live in PROVIDER_MODELS):
+    SONNET            = "claude-sonnet-5-5"   (Anthropic / Vertex builder)
+    OPUS              = "claude-opus-4-6"     (Anthropic / Vertex architect)
+    SONNET_4_6        = "claude-sonnet-4-6"   (previous builder, still accepted)
+    GEMINI_4_CARBON   = "gemini-4-carbon"     (Gemini architect)
+    GEMINI_4_HYDROGEN = "gemini-4-hydrogen"   (Gemini builder)
+    GEMINI_3_1_PRO    = "gemini-3.1-pro-preview", GEMINI_3_5_FLASH = "gemini-3.5-flash"
+                        (previous Gemini pair, still accepted)
 
-Pricing per million tokens (Gemini rates per ai.google.dev docs, 2026-07):
-    Sonnet: $3.00 input  / $15.00 output
-    Opus:   $15.00 input / $75.00 output
-    Gemini 3.5 Flash: $1.50 input / $9.00 output / $0.15 cached read
-    Gemini 3.1 Pro Preview: $2.00 input / $12.00 output / $0.20 cached read
-        (≤200k-token prompts; aimandshoot prompts are ~6k so the higher
-         >200k tier never applies)
+Pricing per million tokens (first-party list prices, checked 2026-12; Claude
+on Vertex AI is billed by Google and may differ):
+    Sonnet 5.5: $2.00 in / $10.00 out / $2.50 cache write / $0.10 cache read
+    Sonnet 4.6: $3.00 in / $15.00 out / $3.75 cache write / $0.30 cache read
+    Opus 4.6:   $5.00 in / $25.00 out / $6.25 cache write / $0.50 cache read
+    Gemini 4 Carbon:   $4.00 in / $20.00 out / $0.20 cached read
+    Gemini 4 Hydrogen: $1.50 in / $7.50 out  / $0.075 cached read
+    Gemini 3.5 Flash:  $1.50 in / $9.00 out  / $0.15 cached read
+    Gemini 3.1 Pro Preview: $2.00 in / $12.00 out / $0.20 cached read (≤200k)
 
 Prompt caching:
-    Anthropic — explicit cache_control blocks:
-        Cache write: 25% more than normal input (one-time cost to store)
-        Cache read:  90% less than normal input (paid on each cache hit)
-        Minimum cacheable block: 1024 tokens
-        Cache TTL: 5 minutes, reset on each hit
-        Max cache breakpoints: 4 per request
+    Claude (provider anthropic AND vertex) — cache_control breakpoints:
+        Each stable cached_block gets an explicit {"type": "ephemeral"}
+        breakpoint once the cumulative prefix reaches the model's minimum
+        (512 tokens on Sonnet 5.5, 1024 on Sonnet 4.6, 4096 on Opus 4.6 —
+        shorter prefixes are silently not cached). ModelConversation also
+        sets top-level automatic caching so each tool-loop request reads
+        the growing history written by the one before it. No beta header:
+        prompt caching is GA on both the Anthropic API and Vertex AI.
+        Writes cost 1.25x input, reads 0.1x (0.05x on Sonnet 5.5); 5-minute
+        TTL refreshed on every hit.
     Gemini — implicit caching, on by default for 2.5+ models:
-        No API surface to manage; hits require a byte-identical prompt
-        PREFIX of ≥4,096 tokens, which is why cached_blocks are joined
-        stable-first ahead of the dynamic text. Hits are reported in
+        No API surface; a hit needs a byte-identical prompt PREFIX of
+        ≥4,096 tokens, which is why cached_blocks are joined stable-first
+        ahead of the dynamic text and the system instruction / tool list
+        are kept deterministic. Gemini 4 models support ONLY implicit
+        caching. For Gemini 3 / 2.5 models, ModelConversation additionally
+        creates an explicit context cache (system instruction + tools +
+        stable blocks, short TTL) so every tool-loop request is a
+        guaranteed hit; if the cache can't be created or expires, the
+        conversation falls back to the inline prefix. Hits are reported in
         usage_metadata.cached_content_token_count and billed at the
         cached-read rate.
 """
@@ -58,32 +73,64 @@ log = get_logger(__name__)
 # Model identifiers
 # ---------------------------------------------------------------------------
 
-SONNET = "claude-sonnet-4-6"
-OPUS = "claude-opus-4-6"
-# Docs (2026-07): gemini-3.5-flash is the recommended agentic/coding model;
-# 3.1 Pro has no stable alias yet — the served ID is the -preview one.
+# Claude IDs are the same on the Anthropic API and on Vertex AI (Claude 4.6
+# and later use the bare first-party ID there).
+SONNET = "claude-sonnet-5-5"  # current Sonnet: default builder
+OPUS = "claude-opus-4-6"  # default architect (set architect_model to change)
+SONNET_4_6 = "claude-sonnet-4-6"  # previous builder default, still accepted
+
+# Gemini (docs, 2026-12): Gemini 4 Carbon is the strongest reasoning model,
+# Gemini 4 Hydrogen the default general-purpose model for everyday coding and
+# tool-using agents. The 3.x pair stays valid for existing configs:
+# gemini-3.5-flash requests are now served by gemini-3.6-flash.
+GEMINI_4_CARBON = "gemini-4-carbon"
+GEMINI_4_HYDROGEN = "gemini-4-hydrogen"
 GEMINI_3_5_FLASH = "gemini-3.5-flash"
 GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
 
-VALID_MODELS = {SONNET, OPUS, GEMINI_3_5_FLASH, GEMINI_3_1_PRO}
+VALID_MODELS = {
+    SONNET,
+    OPUS,
+    SONNET_4_6,
+    GEMINI_4_CARBON,
+    GEMINI_4_HYDROGEN,
+    GEMINI_3_5_FLASH,
+    GEMINI_3_1_PRO,
+}
 
 # Per-provider model menus: the recommended architect/builder pair and the
 # full set of valid IDs. A session routes every call through ONE provider,
 # so any model switch must stay within that provider's list.
-PROVIDER_MODELS: dict[str, dict[str, object]] = {
-    "anthropic": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
-    "vertex": {"architect": OPUS, "builder": SONNET, "all": [OPUS, SONNET]},
-    "google": {
-        "architect": GEMINI_3_1_PRO,
-        "builder": GEMINI_3_5_FLASH,
-        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
-    },
-    "vertex-gemini": {
-        "architect": GEMINI_3_1_PRO,
-        "builder": GEMINI_3_5_FLASH,
-        "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
-    },
+_CLAUDE_MENU: dict[str, object] = {
+    "architect": OPUS,
+    "builder": SONNET,
+    "all": [OPUS, SONNET, SONNET_4_6],
 }
+_GEMINI_MENU: dict[str, object] = {
+    "architect": GEMINI_4_CARBON,
+    "builder": GEMINI_4_HYDROGEN,
+    "all": [GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
+}
+PROVIDER_MODELS: dict[str, dict[str, object]] = {
+    "anthropic": dict(_CLAUDE_MENU),
+    "vertex": dict(_CLAUDE_MENU),
+    "google": dict(_GEMINI_MENU),
+    "vertex-gemini": dict(_GEMINI_MENU),
+}
+
+# Claude models whose thinking is always on: `budget_tokens` and
+# thinking={"type": "disabled"} are rejected with a 400, and depth is set
+# with output_config.effort instead.
+_CLAUDE_ALWAYS_THINKING = {SONNET}
+
+# Gemini models configured with the thinking_level enum (not thinking_budget)
+# and without sampling parameters (temperature/top_p/top_k are ignored or
+# rejected). Carbon tops out at "high".
+_GEMINI_THINKING_LEVEL = {GEMINI_4_CARBON, GEMINI_4_HYDROGEN}
+
+# Gemini models that support explicit context caching (caches.create).
+# Gemini 4 models do not — implicit caching is their only cache.
+_GEMINI_EXPLICIT_CACHE = {GEMINI_3_1_PRO, GEMINI_3_5_FLASH}
 
 # ---------------------------------------------------------------------------
 # Effort presets — how hard each model call works
@@ -111,16 +158,42 @@ def effort_params(effort: str) -> dict:
 # ---------------------------------------------------------------------------
 
 _PRICING: dict[str, dict[str, float]] = {
-    SONNET: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
-    OPUS: {"input": 15.00, "output": 75.00, "cache_write": 18.75, "cache_read": 1.50},
-    # Gemini implicit caching has no write premium — only a discounted read
-    # rate for cached prefix tokens. ≤200k-token tier for 3.1 Pro Preview.
+    SONNET: {"input": 2.00, "output": 10.00, "cache_write": 2.50, "cache_read": 0.10},
+    SONNET_4_6: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
+    OPUS: {"input": 5.00, "output": 25.00, "cache_write": 6.25, "cache_read": 0.50},
+    # Gemini caching has no write premium — only a discounted read rate for
+    # cached prefix tokens (implicit, or explicit cache hits; explicit-cache
+    # storage is billed per hour by Google and is not tracked here).
+    GEMINI_4_CARBON: {"input": 4.00, "output": 20.00, "cache_read": 0.20},
+    GEMINI_4_HYDROGEN: {"input": 1.50, "output": 7.50, "cache_read": 0.075},
     GEMINI_3_5_FLASH: {"input": 1.50, "output": 9.00, "cache_read": 0.15},
     GEMINI_3_1_PRO: {"input": 2.00, "output": 12.00, "cache_read": 0.20},
 }
 
-# Minimum tokens for a block to be eligible for caching
+# Minimum cacheable PREFIX (tokens) when the model has no entry below.
 CACHE_MIN_TOKENS = 1024
+
+# Per-model minimum cacheable prefix for Claude. A cache_control marker on a
+# shorter prefix is accepted but silently writes nothing.
+_CLAUDE_CACHE_MIN_TOKENS = {SONNET: 512, SONNET_4_6: 1024, OPUS: 4096}
+
+# Explicit cache breakpoints we place ourselves. The API allows 4 per
+# request; ModelConversation adds one more via top-level automatic caching.
+_MAX_EXPLICIT_BREAKPOINTS = 3
+
+# Providers that take Claude cache_control breakpoints.
+_CLAUDE_CACHING_PROVIDERS = ("anthropic", "vertex")
+
+# Gemini explicit context cache (Gemini 3 / 2.5 only). The TTL bounds storage
+# billing if a conversation is abandoned without close(); a builder turn's
+# tool loop normally finishes well inside it.
+GEMINI_EXPLICIT_CACHE_TTL = "600s"
+GEMINI_EXPLICIT_CACHE_MIN_TOKENS = 4096
+
+
+def cache_min_tokens(model: Optional[str]) -> int:
+    """Minimum cacheable prefix, in tokens, for a Claude model."""
+    return _CLAUDE_CACHE_MIN_TOKENS.get(model or "", CACHE_MIN_TOKENS)
 
 # ---------------------------------------------------------------------------
 # Retry configuration
@@ -131,6 +204,10 @@ BASE_BACKOFF = 2.0
 MAX_BACKOFF = 60.0
 
 _RETRYABLE_STATUS = {429, 500, 502, 503, 529}
+
+# Statuses with which Gemini rejects a request naming an expired, deleted or
+# incompatible explicit cache; the conversation then drops the cache.
+_GEMINI_CACHE_REJECT_STATUS = {400, 403, 404}
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -185,11 +262,17 @@ class RouterConfig:
     base_backoff: float = BASE_BACKOFF
     timeout: float = 120.0
     system_prompt: Optional[str] = None
-    # Extended-thinking token budget (effort "high"). None disables thinking.
-    # Anthropic: sent as thinking={"type": "enabled", "budget_tokens": N};
-    # Gemini: sent as thinking_config. Must be < max_tokens.
+    # Extended-thinking token budget (effort "high"). None disables thinking
+    # where the model allows it. Claude 4.6: any budget turns on adaptive
+    # thinking; Gemini 3.x: sent as thinking_config.thinking_budget (must be
+    # < max_tokens); Sonnet 5.5 / Gemini 4: read only through _effort_level.
     thinking_budget: Optional[int] = None
-    # Prompt caching (Anthropic only).
+    # Effort preset name ("low" | "medium" | "high"). Models whose thinking
+    # can't be turned off (Sonnet 5.5, Gemini 4) take this as their effort /
+    # thinking level. None → derived from thinking_budget: "high" when a
+    # budget is set, else "low" (closest to "thinking off").
+    effort: Optional[str] = None
+    # Prompt caching (Claude on anthropic and vertex).
     # List of text strings to mark as cached breakpoints, in order.
     # Each string is sent as a separate content block with cache_control.
     # The final string (dynamic part) is sent without cache_control.
@@ -262,7 +345,7 @@ def call_model(
     provider: Optional[str] = None,
     vertex_project_id: Optional[str] = None,
     vertex_region: Optional[str] = None,
-    # Prompt caching — Anthropic only
+    # Prompt caching — Claude (anthropic / vertex); Gemini joins them first
     cached_blocks: Optional[list] = None,
 ) -> RouterResponse:
     """
@@ -278,15 +361,16 @@ def call_model(
 
     Args:
         prompt_text:   The dynamic (uncached) portion of the prompt.
-        model:         One of SONNET, OPUS, GEMINI_3_5_FLASH, or GEMINI_3_1_PRO.
+        model:         Any ID in VALID_MODELS.
         config:        Optional router configuration overrides.
         api_key:       Anthropic API key (provider=anthropic only).
         provider:      "anthropic", "vertex", "google", "vertex-gemini", or "mock".
         cached_blocks: List of stable text strings to send as cached content
-                       blocks before prompt_text. Each block gets a
-                       cache_control breakpoint. Anthropic only — ignored
-                       for other providers. Blocks under CACHE_MIN_TOKENS
-                       are sent without cache_control silently.
+                       blocks before prompt_text. For Claude (anthropic and
+                       vertex) each block gets a cache_control breakpoint
+                       once the prefix reaches the model's minimum; for
+                       Gemini they are joined ahead of prompt_text so the
+                       implicit cache can match the prefix.
 
     Returns:
         RouterResponse with response text, billing metadata, and cache stats.
@@ -378,35 +462,25 @@ def call_model(
         ) from last_error
 
     else:
-        # Build message content — with or without cache blocks
+        # Build message content — with or without cache blocks. A single
+        # call has no follow-up request to read a cache of its dynamic tail,
+        # so only the stable blocks get breakpoints (no automatic caching).
         effective_cached = (
             cached_blocks
-            if (resolved_provider == "anthropic" and cached_blocks)
+            if (resolved_provider in _CLAUDE_CACHING_PROVIDERS and cached_blocks)
             else None
         )
         messages = [
-            {"role": "user", "content": _build_content(prompt_text, effective_cached)}
+            {
+                "role": "user",
+                "content": _build_content(prompt_text, effective_cached, model=model),
+            }
         ]
 
         for attempt in range(config.max_retries + 1):
             try:
-                kwargs: dict = {
-                    "model": model,
-                    "max_tokens": config.max_tokens,
-                    "messages": messages,
-                }
-                if config.system_prompt:
-                    kwargs["system"] = config.system_prompt
-                if config.thinking_budget:
-                    kwargs["thinking"] = {
-                        "type": "enabled",
-                        "budget_tokens": config.thinking_budget,
-                    }
-                # Enable cache headers for Anthropic provider
-                if resolved_provider == "anthropic" and effective_cached:
-                    kwargs["extra_headers"] = {
-                        "anthropic-beta": "prompt-caching-2024-07-31"
-                    }
+                kwargs = _claude_request_kwargs(model, config, auto_cache=False)
+                kwargs["messages"] = messages
 
                 response = client.messages.create(**kwargs)  # type: ignore
                 text = _extract_text(response)
@@ -541,7 +615,10 @@ class ModelConversation:
             timeout=self.config.timeout,
         )
         self._history: list = []  # provider-native messages / contents
-        self._anthropic_cached = False
+        # Gemini explicit context cache (Gemini 3 / 2.5 only): its resource
+        # name, and the dynamic first-turn content sent after it.
+        self._gemini_cache_name: Optional[str] = None
+        self._gemini_dynamic = None
 
     # -- public ---------------------------------------------------------
 
@@ -554,42 +631,50 @@ class ModelConversation:
 
             # Gemini implicit caching hits on a byte-identical prefix, so the
             # stable blocks are joined ahead of the dynamic text — same as
-            # call_model.
-            full_prompt = ("".join(cached_blocks) if cached_blocks else "") + (
-                prompt_text or ""
-            )
+            # call_model. The history always keeps this full first turn; it
+            # is what gets sent if no explicit cache is in use.
+            stable = "".join(cached_blocks) if cached_blocks else ""
+            full_prompt = stable + (prompt_text or "")
             self._history.append(
                 types.Content(role="user", parts=[types.Part(text=full_prompt)])
             )
+            if stable and prompt_text and self.model in _GEMINI_EXPLICIT_CACHE:
+                self._create_gemini_cache(stable, prompt_text)
             return self._call_gemini()
 
         effective_cached = (
             cached_blocks
-            if (self.provider == "anthropic" and cached_blocks)
+            if (self.provider in _CLAUDE_CACHING_PROVIDERS and cached_blocks)
             else None
         )
-        # The cache_control breakpoints live in this first message; the beta
-        # header must accompany every request of the conversation.
-        self._anthropic_cached = bool(effective_cached)
         self._history.append(
-            {"role": "user", "content": _build_content(prompt_text, effective_cached)}
+            {
+                "role": "user",
+                "content": _build_content(
+                    prompt_text, effective_cached, model=self.model
+                ),
+            }
         )
         return self._call_anthropic()
+
+    def close(self) -> None:
+        """Release provider-side resources (the Gemini explicit cache).
+
+        Optional: an unclosed cache expires on its own after
+        GEMINI_EXPLICIT_CACHE_TTL."""
+        if self._gemini_cache_name:
+            name, self._gemini_cache_name = self._gemini_cache_name, None
+            try:
+                self._client.caches.delete(name=name)  # type: ignore
+            except Exception as e:  # best effort — the TTL cleans up anyway
+                log.debug("gemini cache delete failed for %s: %s", name, e)
 
     def send_tool_results(self, results: list[ToolResultMessage]) -> RouterResponse:
         """Answer the model's pending tool calls and return its next response."""
         if self.provider in ("google", "vertex-gemini"):
             from google.genai import types
 
-            parts = [
-                types.Part.from_function_response(
-                    name=r.name,
-                    response=(
-                        {"error": r.output} if r.is_error else {"output": r.output}
-                    ),
-                )
-                for r in results
-            ]
+            parts = [_gemini_function_response_part(types, r) for r in results]
             self._history.append(types.Content(role="user", parts=parts))
             return self._call_gemini()
 
@@ -614,25 +699,19 @@ class ModelConversation:
 
         for attempt in range(config.max_retries + 1):
             try:
-                kwargs: dict = {
-                    "model": self.model,
-                    "max_tokens": config.max_tokens,
-                    # Snapshot — the history keeps growing after this call.
-                    "messages": list(self._history),
-                }
-                if config.system_prompt:
-                    kwargs["system"] = config.system_prompt
-                if config.thinking_budget:
-                    kwargs["thinking"] = {
-                        "type": "enabled",
-                        "budget_tokens": config.thinking_budget,
-                    }
+                # Automatic caching moves a breakpoint to the end of the
+                # history on every request, so each tool-loop request reads
+                # what the previous one wrote. Composes with the explicit
+                # breakpoints on the stable blocks (3 + 1 ≤ 4 slots).
+                kwargs = _claude_request_kwargs(
+                    self.model,
+                    config,
+                    auto_cache=self.provider in _CLAUDE_CACHING_PROVIDERS,
+                )
+                # Snapshot — the history keeps growing after this call.
+                kwargs["messages"] = list(self._history)
                 if config.tools:
                     kwargs["tools"] = config.tools
-                if self._anthropic_cached:
-                    kwargs["extra_headers"] = {
-                        "anthropic-beta": "prompt-caching-2024-07-31"
-                    }
 
                 response = self._client.messages.create(**kwargs)  # type: ignore
 
@@ -718,26 +797,27 @@ class ModelConversation:
         retries = 0
 
         for attempt in range(config.max_retries + 1):
+            cache_name = self._gemini_cache_name
             try:
                 genai_config_kwargs = _gemini_config_kwargs(config, self.model)
-                if config.tools:
-                    genai_config_kwargs["tools"] = [
-                        types.Tool(
-                            function_declarations=[
-                                types.FunctionDeclaration(
-                                    name=t["name"],
-                                    description=t.get("description", ""),
-                                    parameters=t.get("input_schema"),
-                                )
-                                for t in config.tools
-                            ]
+                if cache_name:
+                    # System instruction and tools live in the cache; the
+                    # request names the cache and sends only what follows
+                    # the cached prefix.
+                    genai_config_kwargs.pop("system_instruction", None)
+                    genai_config_kwargs["cached_content"] = cache_name
+                    contents = [self._gemini_dynamic] + self._history[1:]
+                else:
+                    if config.tools:
+                        genai_config_kwargs["tools"] = _gemini_tools(
+                            types, config.tools
                         )
-                    ]
+                    # Snapshot — the history keeps growing after this call.
+                    contents = list(self._history)
 
                 response = self._client.models.generate_content(  # type: ignore
                     model=self.model,
-                    # Snapshot — the history keeps growing after this call.
-                    contents=list(self._history),
+                    contents=contents,
                     config=types.GenerateContentConfig(**genai_config_kwargs),
                 )
 
@@ -767,7 +847,18 @@ class ModelConversation:
 
             except GenAIError as e:
                 code = getattr(e, "code", None)
-                if code == 429 or code in _RETRYABLE_STATUS:
+                if cache_name and code in _GEMINI_CACHE_REJECT_STATUS:
+                    # Expired or rejected explicit cache: drop it and resend
+                    # with the inline prefix (implicit caching still applies).
+                    log.info(
+                        "gemini explicit cache %s rejected (%s); using inline prefix",
+                        cache_name,
+                        code,
+                    )
+                    self._gemini_cache_name = None
+                    last_error = e
+                    retries += 1
+                elif code == 429 or code in _RETRYABLE_STATUS:
                     last_error = e
                     retries += 1
                     if attempt < config.max_retries:
@@ -786,6 +877,46 @@ class ModelConversation:
             f"All {config.max_retries + 1} attempts to {self.model} "
             f"({self.provider}) failed. Last error: {last_error}"
         ) from last_error
+
+    def _create_gemini_cache(self, stable: str, dynamic: str) -> None:
+        """Create an explicit context cache holding the system instruction,
+        tool declarations and stable blocks, so every request of this
+        conversation is a guaranteed cache hit (Gemini 3 / 2.5 only).
+
+        Skipped below GEMINI_EXPLICIT_CACHE_MIN_TOKENS (estimated); any
+        failure leaves the conversation on the inline prefix."""
+        from google.genai import types
+
+        config = self.config
+        estimated = (len(stable) + len(config.system_prompt or "")) // 4
+        if estimated < GEMINI_EXPLICIT_CACHE_MIN_TOKENS:
+            return
+        cache_kwargs: dict = {
+            "display_name": "aimandshoot-builder",
+            "contents": [
+                types.Content(role="user", parts=[types.Part(text=stable)])
+            ],
+            "ttl": GEMINI_EXPLICIT_CACHE_TTL,
+        }
+        if config.system_prompt:
+            cache_kwargs["system_instruction"] = config.system_prompt
+        if config.tools:
+            cache_kwargs["tools"] = _gemini_tools(types, config.tools)
+        try:
+            cache = self._client.caches.create(  # type: ignore
+                model=self.model,
+                config=types.CreateCachedContentConfig(**cache_kwargs),
+            )
+        except Exception as e:
+            log.info("gemini explicit cache not created (%s); using inline prefix", e)
+            return
+        name = getattr(cache, "name", None)
+        if not name:
+            return
+        self._gemini_cache_name = name
+        self._gemini_dynamic = types.Content(
+            role="user", parts=[types.Part(text=dynamic)]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -915,28 +1046,105 @@ def _build_client(
 # ---------------------------------------------------------------------------
 
 
+def _effort_level(config: RouterConfig) -> str:
+    """The effort level for models whose thinking can't be turned off.
+
+    An explicit config.effort wins; otherwise "high" when a thinking budget
+    is set (effort preset "high") and "low" when it isn't — the closest
+    equivalent of the "no thinking" that the low/medium presets mean for
+    models that can switch thinking off."""
+    if config.effort in ("low", "medium", "high"):
+        return config.effort
+    return "high" if config.thinking_budget else "low"
+
+
+def _claude_request_kwargs(model: str, config: RouterConfig, auto_cache: bool) -> dict:
+    """Build the messages.create kwargs shared by call_model and
+    ModelConversation (everything except messages and tools).
+
+    Thinking: models in _CLAUDE_ALWAYS_THINKING reject budget_tokens and
+    "disabled", so they get output_config.effort; older models (4.6) get
+    adaptive thinking when the effort preset asks for thinking, else none.
+    output_config and top-level cache_control travel in extra_body so older
+    pinned SDKs that lack those named parameters still send them."""
+    kwargs: dict = {"model": model, "max_tokens": config.max_tokens}
+    if config.system_prompt:
+        kwargs["system"] = config.system_prompt
+    extra_body: dict = {}
+    if model in _CLAUDE_ALWAYS_THINKING:
+        extra_body["output_config"] = {"effort": _effort_level(config)}
+    elif config.thinking_budget:
+        kwargs["thinking"] = {"type": "adaptive"}
+    if auto_cache:
+        extra_body["cache_control"] = {"type": "ephemeral"}
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+    return kwargs
+
+
 def _gemini_config_kwargs(config: RouterConfig, model: str) -> dict:
     """Build GenerateContentConfig kwargs shared by call_model and
     ModelConversation.
 
-    Thinking must be set explicitly: Gemini models default to dynamic
-    thinking, and thought tokens count toward max_output_tokens — left on
-    defaults, thinking can consume the whole cap and truncate the visible
-    answer. budget None/0 → disabled; pro-class models cannot fully disable
-    thinking, so they get the documented 128 minimum."""
+    Thinking must be set explicitly: Gemini models default to dynamic (or
+    high) thinking, and thought tokens count toward max_output_tokens — left
+    on defaults, thinking can consume the whole cap and truncate the visible
+    answer.
+      * Gemini 4 (_GEMINI_THINKING_LEVEL): thinking_level enum from the
+        effort level; no sampling params (the docs say to remove them).
+      * Older models: thinking_budget, None/0 → disabled; pro-class models
+        cannot fully disable thinking, so they get the documented 128
+        minimum."""
     from google.genai import types
 
-    kwargs: dict = {
-        "max_output_tokens": config.max_tokens,
-        "temperature": config.temperature,
-    }
+    kwargs: dict = {"max_output_tokens": config.max_tokens}
     if config.system_prompt:
         kwargs["system_instruction"] = config.system_prompt
+    if model in _GEMINI_THINKING_LEVEL:
+        kwargs["thinking_config"] = types.ThinkingConfig(
+            thinking_level=_effort_level(config)
+        )
+        return kwargs
+    kwargs["temperature"] = config.temperature
     thinking_budget = config.thinking_budget or 0
     if thinking_budget == 0 and "pro" in model:
         thinking_budget = 128
     kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
     return kwargs
+
+
+def _gemini_tools(types, tools: list) -> list:
+    """Convert the neutral {name, description, input_schema} declarations
+    into one Gemini Tool. Deterministic order — the tool list is part of the
+    cached prefix."""
+    return [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t.get("description", ""),
+                    parameters=t.get("input_schema"),
+                )
+                for t in tools
+            ]
+        )
+    ]
+
+
+def _gemini_function_response_part(types, result: "ToolResultMessage"):
+    """One function_response Part answering a function_call.
+
+    Carries the call's id when the model sent one: newer Gemini models match
+    each FunctionResponse to its call by id and name."""
+    fr_kwargs: dict = {
+        "name": result.name,
+        "response": (
+            {"error": result.output} if result.is_error else {"output": result.output}
+        ),
+    }
+    if result.tool_call_id:
+        fr_kwargs["id"] = result.tool_call_id
+    return types.Part(function_response=types.FunctionResponse(**fr_kwargs))
 
 
 def _gemini_usage(response, model: str) -> tuple[int, int, int, float]:
@@ -1003,27 +1211,38 @@ def _anthropic_tool_calls(response) -> list:
     ]
 
 
-def _build_content(dynamic_text: str, cached_blocks: Optional[list]) -> list | str:
+def _build_content(
+    dynamic_text: str,
+    cached_blocks: Optional[list],
+    model: Optional[str] = None,
+) -> list | str:
     """
     Build the message content for a request.
 
     If cached_blocks is None or empty, returns a plain string (no caching).
     Otherwise returns a list of content blocks — each cached block gets a
     cache_control breakpoint, the dynamic text is appended without one.
-    Blocks under CACHE_MIN_TOKENS are included but without cache_control
-    (the API would ignore it anyway).
+
+    A breakpoint caches the whole PREFIX up to it, so eligibility is judged
+    on the cumulative prefix (1 token ≈ 4 chars) against the model's minimum
+    (cache_min_tokens). Blocks before that point, and any past
+    _MAX_EXPLICIT_BREAKPOINTS, are sent without cache_control.
     """
     if not cached_blocks:
         return dynamic_text
 
+    minimum = cache_min_tokens(model)
     content = []
+    prefix_chars = 0
+    markers = 0
     for block_text in cached_blocks:
         if not block_text or not block_text.strip():
             continue
-        estimated = len(block_text) // 4  # 1 token ≈ 4 chars
+        prefix_chars += len(block_text)
         block: dict = {"type": "text", "text": block_text}
-        if estimated >= CACHE_MIN_TOKENS:
+        if prefix_chars // 4 >= minimum and markers < _MAX_EXPLICIT_BREAKPOINTS:
             block["cache_control"] = {"type": "ephemeral"}
+            markers += 1
         content.append(block)
 
     # Dynamic text — no cache_control

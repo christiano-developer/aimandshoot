@@ -34,8 +34,6 @@ from .ui.dashboard import parse_plan_for_dashboard
 from .log import get_logger, setup_logging
 from .engine.orchestrator import Orchestrator, OrchestratorConfig
 from .providers.router import (
-    GEMINI_3_1_PRO,
-    GEMINI_3_5_FLASH,
     OPUS,
     PROVIDER_MODELS,
     SONNET,
@@ -104,12 +102,15 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
     architect_model = raw.get("architect_model") or OPUS
     builder_model = raw.get("builder_model") or SONNET
     if gemini_provider:
-        # Coerce the Claude defaults (incl. from the bundled config.yaml) to
-        # the Gemini pair; anything else was set deliberately — leave it.
-        if architect_model == OPUS:
-            architect_model = GEMINI_3_1_PRO
-        if builder_model == SONNET:
-            builder_model = GEMINI_3_5_FLASH
+        # A Gemini provider can't serve any Claude ID, so coerce every Claude
+        # model (the defaults, the bundled config.yaml, or an older project
+        # config written before the defaults moved) to the Gemini pair.
+        # Gemini IDs were set deliberately — leave them.
+        gemini_menu = PROVIDER_MODELS["google"]
+        if architect_model.startswith("claude-"):
+            architect_model = str(gemini_menu["architect"])
+        if builder_model.startswith("claude-"):
+            builder_model = str(gemini_menu["builder"])
 
     return OrchestratorConfig(
         root=root,

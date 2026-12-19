@@ -22,7 +22,15 @@ from aimandshoot.cli import (
     _persist_config,
     load_config,
 )
-from aimandshoot.providers.router import GEMINI_3_1_PRO, GEMINI_3_5_FLASH, OPUS, SONNET
+from aimandshoot.providers.router import (
+    GEMINI_3_1_PRO,
+    GEMINI_3_5_FLASH,
+    GEMINI_4_CARBON,
+    GEMINI_4_HYDROGEN,
+    OPUS,
+    SONNET,
+    SONNET_4_6,
+)
 
 _CRED_VARS = [
     "PROVIDER",
@@ -140,9 +148,16 @@ class TestPromptModels:
     def test_single_cheapest(self, mocker):
         select = mocker.patch("aimandshoot.cli.questionary.select")
         select.return_value.ask.return_value = (
-            f"single — {GEMINI_3_5_FLASH} for everything (cheapest)"
+            f"single — {GEMINI_4_HYDROGEN} for everything (cheapest)"
         )
-        assert _prompt_models("google") == (GEMINI_3_5_FLASH, GEMINI_3_5_FLASH)
+        assert _prompt_models("google") == (GEMINI_4_HYDROGEN, GEMINI_4_HYDROGEN)
+
+    def test_recommended_gemini_pair(self, mocker):
+        select = mocker.patch("aimandshoot.cli.questionary.select")
+        select.return_value.ask.return_value = (
+            f"recommended — {GEMINI_4_CARBON} plans, {GEMINI_4_HYDROGEN} builds"
+        )
+        assert _prompt_models("google") == (GEMINI_4_CARBON, GEMINI_4_HYDROGEN)
 
     def test_custom_two_selects(self, mocker):
         select = mocker.patch("aimandshoot.cli.questionary.select")
@@ -220,6 +235,45 @@ class TestGoalValidation:
 
     def test_real_goal_accepted(self):
         assert _validate_goal("add a settings page") is True
+
+
+class TestGeminiModelCoercion:
+    """A Gemini provider can't serve Claude IDs: load_config swaps every
+    Claude model for the Gemini pair, including IDs from configs written
+    before the defaults moved."""
+
+    @pytest.fixture
+    def gemini_env(self, monkeypatch):
+        for var in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("PROVIDER", "google")
+
+    def test_defaults_become_gemini_pair(self, tmp_path, gemini_env):
+        cfg = load_config(tmp_path, {})
+        assert (cfg.architect_model, cfg.builder_model) == (
+            GEMINI_4_CARBON,
+            GEMINI_4_HYDROGEN,
+        )
+
+    def test_older_claude_ids_are_coerced(self, tmp_path, gemini_env):
+        (tmp_path / "config.yaml").write_text(
+            f"architect_model: {OPUS}\nbuilder_model: {SONNET_4_6}\n"
+        )
+        cfg = load_config(tmp_path, {})
+        assert (cfg.architect_model, cfg.builder_model) == (
+            GEMINI_4_CARBON,
+            GEMINI_4_HYDROGEN,
+        )
+
+    def test_explicit_gemini_ids_are_kept(self, tmp_path, gemini_env):
+        (tmp_path / "config.yaml").write_text(
+            f"architect_model: {GEMINI_3_1_PRO}\nbuilder_model: {GEMINI_3_5_FLASH}\n"
+        )
+        cfg = load_config(tmp_path, {})
+        assert (cfg.architect_model, cfg.builder_model) == (
+            GEMINI_3_1_PRO,
+            GEMINI_3_5_FLASH,
+        )
 
 
 class TestPersistConfig:

@@ -3,7 +3,7 @@ test_router.py — Tests for cost calculation, provider resolution,
 prompt caching content builder, and model routing logic.
 
 Cost accuracy is critical for production — these tests validate the
-pricing math against known Anthropic pricing as of 2026-03.
+pricing math against published list prices as of 2026-12.
 """
 
 from __future__ import annotations
@@ -17,8 +17,11 @@ from aimandshoot.providers.router import (
     CACHE_MIN_TOKENS,
     GEMINI_3_1_PRO,
     GEMINI_3_5_FLASH,
+    GEMINI_4_CARBON,
+    GEMINI_4_HYDROGEN,
     OPUS,
     SONNET,
+    SONNET_4_6,
     VALID_MODELS,
     RouterConfig,
     RouterError,
@@ -36,56 +39,33 @@ from aimandshoot.providers.router import (
 
 
 class TestCostCalculation:
-    """Validates pricing math against Anthropic's published rates."""
+    """Validates pricing math against Anthropic's published rates (2026-12)."""
 
-    def test_sonnet_input_only(self):
-        # Sonnet: $3.00 per million input tokens
-        cost = _calculate_cost(SONNET, 1_000_000, 0)
-        assert abs(cost - 3.00) < 0.001
+    # (model, input, output, cache_write, cache_read) in USD per 1M tokens
+    RATES = [
+        (SONNET, 2.00, 10.00, 2.50, 0.10),  # Sonnet 5.5
+        (SONNET_4_6, 3.00, 15.00, 3.75, 0.30),
+        (OPUS, 5.00, 25.00, 6.25, 0.50),  # Opus 4.6
+    ]
 
-    def test_sonnet_output_only(self):
-        # Sonnet: $15.00 per million output tokens
-        cost = _calculate_cost(SONNET, 0, 1_000_000)
-        assert abs(cost - 15.00) < 0.001
-
-    def test_opus_input_only(self):
-        # Opus: $15.00 per million input tokens
-        cost = _calculate_cost(OPUS, 1_000_000, 0)
-        assert abs(cost - 15.00) < 0.001
-
-    def test_opus_output_only(self):
-        # Opus: $75.00 per million output tokens
-        cost = _calculate_cost(OPUS, 0, 1_000_000)
-        assert abs(cost - 75.00) < 0.001
+    @pytest.mark.parametrize("model,inp,out,write,read", RATES)
+    def test_per_million_rates(self, model, inp, out, write, read):
+        m = 1_000_000
+        assert abs(_calculate_cost(model, m, 0) - inp) < 0.001
+        assert abs(_calculate_cost(model, 0, m) - out) < 0.001
+        assert abs(_calculate_cost(model, 0, 0, cache_write_tokens=m) - write) < 0.001
+        assert abs(_calculate_cost(model, 0, 0, cache_read_tokens=m) - read) < 0.001
 
     def test_combined_sonnet_cost(self):
         # Typical turn: 4000 input, 2000 output
         cost = _calculate_cost(SONNET, 4000, 2000)
-        expected = (4000 / 1_000_000) * 3.00 + (2000 / 1_000_000) * 15.00
+        expected = (4000 / 1_000_000) * 2.00 + (2000 / 1_000_000) * 10.00
         assert abs(cost - expected) < 1e-6
 
     def test_combined_opus_cost(self):
         cost = _calculate_cost(OPUS, 4000, 2000)
-        expected = (4000 / 1_000_000) * 15.00 + (2000 / 1_000_000) * 75.00
+        expected = (4000 / 1_000_000) * 5.00 + (2000 / 1_000_000) * 25.00
         assert abs(cost - expected) < 1e-6
-
-    def test_sonnet_cache_write_cost(self):
-        # Cache write: $3.75 per million tokens for Sonnet
-        cost = _calculate_cost(SONNET, 0, 0, cache_write_tokens=1_000_000)
-        assert abs(cost - 3.75) < 0.001
-
-    def test_sonnet_cache_read_cost(self):
-        # Cache read: $0.30 per million tokens for Sonnet (90% savings)
-        cost = _calculate_cost(SONNET, 0, 0, cache_read_tokens=1_000_000)
-        assert abs(cost - 0.30) < 0.001
-
-    def test_opus_cache_write_cost(self):
-        cost = _calculate_cost(OPUS, 0, 0, cache_write_tokens=1_000_000)
-        assert abs(cost - 18.75) < 0.001
-
-    def test_opus_cache_read_cost(self):
-        cost = _calculate_cost(OPUS, 0, 0, cache_read_tokens=1_000_000)
-        assert abs(cost - 1.50) < 0.001
 
     def test_unknown_model_returns_zero(self):
         cost = _calculate_cost("unknown-model-v99", 1000, 1000)
@@ -99,11 +79,12 @@ class TestCostCalculation:
 class TestCacheSavings:
     """Validates that caching produces real savings vs. normal input."""
 
-    def test_sonnet_cache_read_is_90_pct_cheaper(self):
+    def test_sonnet_cache_read_is_95_pct_cheaper(self):
+        # Sonnet 5.5 cache reads are 0.05x input
         normal = _calculate_cost(SONNET, 10_000, 0)
         cached = _calculate_cost(SONNET, 0, 0, cache_read_tokens=10_000)
         savings_pct = (1 - cached / normal) * 100
-        assert savings_pct >= 89, f"Cache savings only {savings_pct:.1f}%"
+        assert savings_pct >= 94, f"Cache savings only {savings_pct:.1f}%"
 
     def test_opus_cache_read_is_90_pct_cheaper(self):
         normal = _calculate_cost(OPUS, 10_000, 0)
@@ -113,7 +94,7 @@ class TestCacheSavings:
 
     def test_cache_write_is_25_pct_more_expensive(self):
         """Cache write should cost 25% more than normal input (one-time cost)."""
-        for model in (SONNET, OPUS):
+        for model in (SONNET, SONNET_4_6, OPUS):
             normal = _calculate_cost(model, 10_000, 0)
             write = _calculate_cost(model, 0, 0, cache_write_tokens=10_000)
             ratio = write / normal
@@ -235,6 +216,28 @@ class TestBuildContent:
         result = _build_content("dynamic", [big, big])
         assert isinstance(result, list)
         assert len(result) == 3  # 2 cached + 1 dynamic
+        assert all("cache_control" in b for b in result[:2])
+
+    def test_threshold_is_judged_on_the_cumulative_prefix(self):
+        """A breakpoint caches everything before it, so a small block that
+        follows a big one is still worth a breakpoint."""
+        half = "x" * (CACHE_MIN_TOKENS * 2)  # ~half the minimum each
+        result = _build_content("dynamic", [half, half])
+        assert "cache_control" not in result[0]
+        assert result[1]["cache_control"] == {"type": "ephemeral"}
+
+    def test_minimum_is_per_model(self):
+        """Sonnet 5.5 caches from 512 tokens; Opus 4.6 needs 4096."""
+        block = "x" * (600 * 4)  # ~600 tokens
+        assert "cache_control" in _build_content("d", [block], model=SONNET)[0]
+        assert "cache_control" not in _build_content("d", [block], model=OPUS)[0]
+        assert "cache_control" not in _build_content("d", [block], model=SONNET_4_6)[0]
+
+    def test_at_most_three_explicit_breakpoints(self):
+        """4 slots per request; one is kept for automatic caching."""
+        big = "x" * (CACHE_MIN_TOKENS * 4 + 100)
+        result = _build_content("dynamic", [big] * 5)
+        assert sum("cache_control" in b for b in result) == 3
 
     def test_empty_cache_block_text_skipped(self):
         big = "x" * (CACHE_MIN_TOKENS * 4 + 100)
@@ -267,16 +270,43 @@ class TestRouterConfig:
 
 class TestGeminiCatalog:
     def test_model_ids_match_current_docs(self):
-        # 3.1 Pro has no stable alias — the served ID is the -preview one
+        assert GEMINI_4_CARBON == "gemini-4-carbon"
+        assert GEMINI_4_HYDROGEN == "gemini-4-hydrogen"
+        # Previous pair, kept valid for existing configs.
         assert GEMINI_3_5_FLASH == "gemini-3.5-flash"
         assert GEMINI_3_1_PRO == "gemini-3.1-pro-preview"
 
     def test_gemini_models_are_valid(self):
-        assert GEMINI_3_5_FLASH in VALID_MODELS
-        assert GEMINI_3_1_PRO in VALID_MODELS
+        for model in (GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_3_5_FLASH, GEMINI_3_1_PRO):
+            assert model in VALID_MODELS
+
+    def test_claude_ids_are_valid(self):
+        assert SONNET == "claude-sonnet-5-5"
+        for model in (SONNET, SONNET_4_6, OPUS):
+            assert model in VALID_MODELS
+
+    def test_default_pairs(self):
+        from aimandshoot.providers.router import PROVIDER_MODELS
+
+        for provider in ("anthropic", "vertex"):
+            assert PROVIDER_MODELS[provider]["builder"] == SONNET
+            assert PROVIDER_MODELS[provider]["architect"] == OPUS
+        for provider in ("google", "vertex-gemini"):
+            assert PROVIDER_MODELS[provider]["architect"] == GEMINI_4_CARBON
+            assert PROVIDER_MODELS[provider]["builder"] == GEMINI_4_HYDROGEN
 
 
 class TestGeminiCostCalculation:
+    def test_gemini_4_rates(self):
+        m = 1_000_000
+        # Carbon: $4.00 / $20.00 / $0.20 cached; Hydrogen: $1.50 / $7.50 / $0.075
+        assert abs(_calculate_cost(GEMINI_4_CARBON, m, m) - 24.00) < 0.001
+        assert abs(_calculate_cost(GEMINI_4_CARBON, 0, 0, cache_read_tokens=m) - 0.20) < 0.001
+        assert abs(_calculate_cost(GEMINI_4_HYDROGEN, m, m) - 9.00) < 0.001
+        assert abs(
+            _calculate_cost(GEMINI_4_HYDROGEN, 0, 0, cache_read_tokens=m) - 0.075
+        ) < 0.0001
+
     def test_flash_input_only(self):
         # 3.5 Flash: $1.50 per million input tokens
         assert abs(_calculate_cost(GEMINI_3_5_FLASH, 1_000_000, 0) - 1.50) < 0.001
@@ -368,7 +398,9 @@ def _fake_anthropic_client():
 
 
 class TestThinkingWiring:
-    def test_anthropic_thinking_kwarg_sent_when_budgeted(self):
+    def test_sonnet_5_5_uses_effort_not_budget(self):
+        """Sonnet 5.5 rejects budget_tokens and disabled thinking with a 400:
+        the effort preset is sent as output_config.effort instead."""
         from aimandshoot.providers.router import call_model
 
         client = _fake_anthropic_client()
@@ -380,16 +412,77 @@ class TestThinkingWiring:
                 provider="anthropic",
             )
         kwargs = client.messages.create.call_args.kwargs
-        assert kwargs["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+        assert "thinking" not in kwargs
+        assert kwargs["extra_body"]["output_config"] == {"effort": "high"}
         assert kwargs["max_tokens"] == 8192
 
-    def test_anthropic_no_thinking_kwarg_by_default(self):
+    def test_sonnet_5_5_low_effort_without_budget(self):
         from aimandshoot.providers.router import call_model
 
         client = _fake_anthropic_client()
         with patch("aimandshoot.providers.router._build_client", return_value=client):
             call_model("prompt", SONNET, provider="anthropic")
-        assert "thinking" not in client.messages.create.call_args.kwargs
+        kwargs = client.messages.create.call_args.kwargs
+        assert "thinking" not in kwargs
+        assert kwargs["extra_body"]["output_config"] == {"effort": "low"}
+
+    def test_explicit_effort_wins(self):
+        from aimandshoot.providers.router import call_model
+
+        client = _fake_anthropic_client()
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("prompt", SONNET, config=RouterConfig(effort="medium"),
+                       provider="anthropic")
+        kwargs = client.messages.create.call_args.kwargs
+        assert kwargs["extra_body"]["output_config"] == {"effort": "medium"}
+
+    def test_4_6_models_get_adaptive_thinking_when_budgeted(self):
+        from aimandshoot.providers.router import call_model
+
+        for model in (OPUS, SONNET_4_6):
+            client = _fake_anthropic_client()
+            with patch("aimandshoot.providers.router._build_client", return_value=client):
+                call_model("prompt", model, config=RouterConfig(thinking_budget=4096),
+                           provider="anthropic")
+            kwargs = client.messages.create.call_args.kwargs
+            assert kwargs["thinking"] == {"type": "adaptive"}
+            assert "extra_body" not in kwargs
+
+    def test_4_6_models_no_thinking_by_default(self):
+        from aimandshoot.providers.router import call_model
+
+        client = _fake_anthropic_client()
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("prompt", OPUS, provider="anthropic")
+        kwargs = client.messages.create.call_args.kwargs
+        assert "thinking" not in kwargs
+        assert "extra_body" not in kwargs
+
+    def test_no_legacy_prompt_caching_beta_header(self):
+        """Prompt caching is GA; the 2024 beta header must not be sent."""
+        from aimandshoot.providers.router import call_model
+
+        big = "x" * 20_000
+        for provider in ("anthropic", "vertex"):
+            client = _fake_anthropic_client()
+            with patch("aimandshoot.providers.router._build_client", return_value=client):
+                call_model("prompt", SONNET, provider=provider, cached_blocks=[big])
+            assert "extra_headers" not in client.messages.create.call_args.kwargs
+
+    def test_vertex_call_model_sends_cache_breakpoints(self):
+        """Claude on Vertex takes the same cache_control blocks as the
+        Anthropic API; a single call adds no automatic caching."""
+        from aimandshoot.providers.router import call_model
+
+        big = "x" * 20_000
+        client = _fake_anthropic_client()
+        with patch("aimandshoot.providers.router._build_client", return_value=client):
+            call_model("dynamic", SONNET, provider="vertex", cached_blocks=[big])
+        kwargs = client.messages.create.call_args.kwargs
+        content = kwargs["messages"][0]["content"]
+        assert content[0]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in content[1]
+        assert "cache_control" not in kwargs.get("extra_body", {})
 
     def test_anthropic_thinking_blocks_excluded_from_text(self):
         from types import SimpleNamespace
@@ -488,6 +581,27 @@ class TestThinkingWiring:
             "thinking_config",
             {"thinking_budget": 128},
         )
+
+    def test_gemini_4_uses_thinking_level_and_no_temperature(self, monkeypatch):
+        from aimandshoot.providers.router import call_model
+
+        for model in (GEMINI_4_CARBON, GEMINI_4_HYDROGEN):
+            for budget, level in ((None, "low"), (4096, "high")):
+                captured, client = self._gemini_env(monkeypatch)
+                with patch(
+                    "aimandshoot.providers.router._build_client", return_value=client
+                ):
+                    call_model(
+                        "prompt",
+                        model,
+                        config=RouterConfig(thinking_budget=budget),
+                        provider="google",
+                    )
+                assert captured["thinking_config"] == (
+                    "thinking_config",
+                    {"thinking_level": level},
+                )
+                assert "temperature" not in captured
 
     def test_gemini_thought_tokens_counted_in_output(self, monkeypatch):
         """thoughts_token_count is billed at the output rate — it must be
@@ -641,19 +755,13 @@ class TestModelConversationGemini:
             captured.update(kw)
             return SimpleNamespace(**kw)
 
-        class _Part(SimpleNamespace):
-            @staticmethod
-            def from_function_response(name, response):
-                return SimpleNamespace(
-                    function_response={"name": name, "response": response}
-                )
-
         fake_genai = pytypes.ModuleType("google.genai")
         fake_genai.types = SimpleNamespace(
             GenerateContentConfig=_generate_content_config,
             ThinkingConfig=lambda **kw: ("thinking_config", kw),
             Content=lambda **kw: SimpleNamespace(**kw),
-            Part=_Part,
+            Part=lambda **kw: SimpleNamespace(**kw),
+            FunctionResponse=lambda **kw: dict(kw),
             Tool=lambda **kw: SimpleNamespace(**kw),
             FunctionDeclaration=lambda **kw: SimpleNamespace(**kw),
         )
