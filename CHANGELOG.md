@@ -79,6 +79,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `package.json` says.
 
 ### Changed
+- **Plan updates are structured output, not scraped XML (roadmap Phase 2).** The builder now
+  ends each turn by calling a `submit_turn` tool, and the architect plans with `submit_plan` /
+  `submit_replan`. The engine validates each submission against a schema and sends every
+  problem back to the model as a tool error so it can correct itself, instead of silently
+  half-reading a misspelled tag. Builder progress is a list of task texts plus an optional phase
+  number (a task mentioning "phase 2" can no longer redirect the update), and the architect's
+  tasks are objects the engine renders as checkboxes, so a non-checkbox task list can no longer
+  reach the plan. The old XML parser stays as a fallback for a model that replies in text, and
+  every report is audited (`structured_output`: `structured`, `rejected` or `legacy_xml`). The
+  mock provider now speaks the new contract, so `PROVIDER=mock` init produces a real plan.
+
+### Changed
 - **The workspace is horizontal bands, not a two-pane split.** The session's numbers are
   short and many: stacked in a narrow right-hand column each needed its own row, `Operation`
   wrapped mid-sentence, and the plan sat below the fold. They now read left to right across

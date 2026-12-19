@@ -26,7 +26,8 @@ import types
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Scripted turns — each is a full XML response the orchestrator parses
+# Scripted turns — each becomes a submit_turn call (or XML, when the caller
+# offers no submission tool) that the orchestrator parses
 # ---------------------------------------------------------------------------
 
 _TURN_SCRIPTS = {
@@ -495,6 +496,75 @@ def _final_response(turn_data: tuple) -> object:
 
 
 # ---------------------------------------------------------------------------
+# Structured submissions (roadmap Phase 2) — when the caller offers a
+# submission tool, the mock calls it the way a real model would, instead of
+# replying with XML. Without the tool it still replies with XML, which keeps
+# the engine's legacy fallback exercised too.
+# ---------------------------------------------------------------------------
+
+_MOCK_PLAN = {
+    "stack": "Python/Flask/pytest",
+    "test_command": "python -m pytest tests/ -x -q",
+    "master_plan": "# Todo app\n\nA small Flask REST API for todos with JSON storage.",
+    "phases": [
+        {
+            "number": 1,
+            "title": "Core",
+            "tasks": [
+                {"description": "create Todo model", "done": False},
+                {"description": "implement storage", "done": False},
+                {"description": "build API", "done": False},
+                {"description": "write tests", "done": False},
+            ],
+        },
+        {
+            "number": 2,
+            "title": "Ship",
+            "tasks": [
+                {"description": "create application entry point", "done": False},
+                {"description": "write README and deployment config", "done": False},
+            ],
+        },
+    ],
+    "next_task": "create Todo model",
+}
+
+_MOCK_REPLAN = {
+    "summary": "Storage raises KeyError for missing items; the API maps it to 404.",
+    "next_task": "make storage raise KeyError for missing items and map it to 404 in the API",
+}
+
+
+def _submit_turn_input(turn_data: tuple) -> dict:
+    """The structured equivalent of _build_final_xml."""
+    subplan = turn_data[2] if len(turn_data) > 2 else ""
+    payload = {
+        "summary": turn_data[0],
+        "completed_tasks": [
+            line.strip()[len("- [x] "):]
+            for line in subplan.splitlines()
+            if line.strip().startswith("- [x] ")
+        ],
+        "next_task": turn_data[3] if len(turn_data) > 3 else "continue",
+        "what_was_done": turn_data[0],
+        "files_changed": [op[1] for op in turn_data[1]],
+    }
+    if len(turn_data) > 5 and turn_data[5]:
+        payload["flag"] = turn_data[5]
+    return payload
+
+
+def _tool_use_response(name: str, tool_input: dict) -> object:
+    r = types.SimpleNamespace()
+    r.content = [
+        types.SimpleNamespace(type="tool_use", id=f"mock_{name}", name=name, input=tool_input)
+    ]
+    r.usage = types.SimpleNamespace(input_tokens=1200, output_tokens=600)
+    r.stop_reason = "tool_use"
+    return r
+
+
+# ---------------------------------------------------------------------------
 # Smart mock client
 # ---------------------------------------------------------------------------
 
@@ -505,7 +575,7 @@ class SmartMockClient:
     the native tool-use conversation shape:
 
       leg 1 (user prompt)        → tool_use blocks for the turn's file ops
-      leg 2 (tool_result blocks) → final three-section XML
+      leg 2 (tool_result blocks) → submit_turn call (final XML if not offered)
 
     Which leg is being requested is read from the message history (a fresh
     client is built per turn, so no counter can survive between calls); the
@@ -556,16 +626,26 @@ class _Messages:
         time.sleep(0.4)  # simulate network latency
 
         messages = kwargs.get("messages") or []
+        offered = {t.get("name") for t in kwargs.get("tools") or [] if isinstance(t, dict)}
+
+        # Architect calls offer only their submission tool.
+        if "submit_plan" in offered:
+            return _tool_use_response("submit_plan", _MOCK_PLAN)
+        if "submit_replan" in offered:
+            return _tool_use_response("submit_replan", _MOCK_REPLAN)
+
         second_leg = self._has_tool_results(messages)
         script_turn = self._client._script_turn(advance=not second_leg)
         turn_fn = _TURN_SCRIPTS.get(script_turn)
         turn_data = turn_fn() if turn_fn else ("No-op turn.", [], "", "done")
 
-        # Tool-use only makes sense when the caller declared tools (the
-        # builder's ModelConversation). Single-shot call_model (architect
-        # init / replan) gets the final XML straight away, as do the second
-        # leg of a turn and turns with no file ops.
-        if second_leg or not turn_data[1] or "tools" not in kwargs:
+        # File tool calls only make sense when the caller declared file tools
+        # (the builder's ModelConversation). Otherwise — and on the second
+        # leg of a turn, and for turns with no file ops — the turn finishes:
+        # by calling submit_turn when it is offered, with XML when it is not.
+        if second_leg or not turn_data[1] or "write_file" not in offered:
+            if "submit_turn" in offered:
+                return _tool_use_response("submit_turn", _submit_turn_input(turn_data))
             return _final_response(turn_data)
 
         r = types.SimpleNamespace()

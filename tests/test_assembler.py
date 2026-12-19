@@ -174,25 +174,37 @@ class TestConstraints:
         assert "rejected" in c
 
     def test_architect_constraints_omit_tool_rules(self):
-        """The architect has no tools — its constraints must not claim it
-        does, but must still carry the three-section response contract."""
+        """The architect has no file tools — its constraints must not claim
+        it does, but must still carry its submission contract."""
         c = get_default_constraints("", role="architect")
         assert "read_file" not in c
-        assert "<subplan_update>" in c
-        assert "three XML sections" in c
+        assert "submit_replan" in c
+        for field_name in ("master_plan", "phases", "next_task"):
+            assert field_name in c, field_name
 
-    def test_response_template_documents_inner_tags(self):
-        """The three sections' inner tags must be shown — models omit
-        subplan_update/next_task/what_was_done when never told they exist."""
+    def test_response_template_documents_submission_fields(self):
+        """Every submit_turn field must be named in the prompt — models omit
+        fields (completed_tasks, next_task, what_was_done) never shown to
+        them, whatever the tool schema says."""
         c = get_default_constraints("")
-        for tag in (
-            "<subplan_update>",
-            "<next_task>",
-            "<what_was_done>",
-            "<files_changed>",
-            "<decisions_locked>",
+        assert "submit_turn" in c
+        for field_name in (
+            "completed_tasks",
+            "next_task",
+            "what_was_done",
+            "files_changed",
+            "decisions_locked",
+            "flag",
         ):
-            assert tag in c, tag
+            assert field_name in c, field_name
+
+    def test_no_xml_contract_left_in_prompts(self):
+        """The XML response contract is gone from what models are told —
+        only the fallback parser still understands it."""
+        for role in ("builder", "architect"):
+            c = get_default_constraints("", role=role)
+            assert "XML sections" not in c
+            assert "<subplan_update>" not in c
 
     def test_constraints_fit_budget(self):
         """The full constraints block must fit its budget untruncated."""
@@ -207,7 +219,7 @@ class TestConstraints:
             c = get_default_constraints(stack)
             assert "str_replace" in c
             assert "plans/" in c
-            assert "three XML sections" in c
+            assert "submit_turn" in c
 
 
 # ======================================================================
