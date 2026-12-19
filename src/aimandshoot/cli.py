@@ -340,8 +340,16 @@ def _persist_config(root: Path, **values) -> None:
         ]
     for key, value in values.items():
         for i, line in enumerate(lines):
-            if line.strip().startswith(f"{key}:"):
-                lines[i] = f"{key}: {value}"
+            # Top-level keys only: an indented `key:` belongs to a nested map.
+            if line.startswith(f"{key}:"):
+                # A block value (`bash_allow:` followed by `  - "npm test"`
+                # lines) continues on the indented lines below it. Replacing
+                # only the key line would orphan them and make the file
+                # unparseable, so they go too.
+                end = i + 1
+                while end < len(lines) and lines[end][:1] in (" ", "\t", "-"):
+                    end += 1
+                lines[i:end] = [f"{key}: {value}"]
                 break
         else:
             lines.append(f"{key}: {value}")
@@ -638,6 +646,25 @@ def main() -> None:
         parser.print_help()
 
 
+def _needs_configure(environ=None) -> bool:
+    """True when nothing in the environment says how to reach a model.
+
+    The mock provider needs no credentials, so `PROVIDER=mock` is a complete
+    setup on its own. Checking only for API keys sent a mock project —
+    including the README's own `PROVIDER=mock MOCK_MODE=realistic aimandshoot`
+    dev command — back through provider setup on every launch.
+    """
+    env = os.environ if environ is None else environ
+    if env.get("PROVIDER", "").strip().lower() == "mock":
+        return False
+    return not (
+        env.get("ANTHROPIC_API_KEY")
+        or env.get("VERTEX_PROJECT_ID")
+        or env.get("GEMINI_API_KEY")
+        or env.get("GOOGLE_API_KEY")
+    )
+
+
 def cmd_wizard(root: Path) -> None:
     """
     Interactive wizard — the primary UX. Launched when aimandshoot is run
@@ -651,13 +678,7 @@ def cmd_wizard(root: Path) -> None:
 
     # ── Inline configure if no credentials found ────────────────────────
     _load_credentials(root)
-    _needs_configure = (
-        not os.environ.get("ANTHROPIC_API_KEY")
-        and not os.environ.get("VERTEX_PROJECT_ID")
-        and not os.environ.get("GEMINI_API_KEY")
-        and not os.environ.get("GOOGLE_API_KEY")
-    )
-    if _needs_configure:
+    if _needs_configure():
         print("  No credentials found.\n")
         provider = questionary.select(
             "  Provider?",
