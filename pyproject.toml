@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aimandshoot"
 version = "0.1.0"
-description = "Structured episodic AI coding agent — Claude Opus plans, Claude Sonnet executes."
+description = "Structured episodic AI coding agent: an architect model plans, a builder model executes, and you approve every turn."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 authors = [
     { name = "Christiano Fernandes", email = "christiano.developer05@gmail.com" },
 ]
-keywords = ["ai", "agent", "claude", "anthropic", "llm", "code-generation", "tui", "coding-agent"]
+keywords = ["ai", "agent", "claude", "anthropic", "gemini", "llm", "code-generation", "tui", "coding-agent"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -26,15 +26,21 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
     "Topic :: Software Development :: Code Generators",
 ]
+# Lower bounds are the oldest versions the test suite passes against
+# (checked with `uv pip install --resolution lowest-direct`). textual moves
+# fast and the TUI uses its selection API, so it is capped at the next major;
+# the others are capped at their next major as a guard against breaking
+# releases.
 dependencies = [
-    "anthropic>=0.40.0",
-    "rich>=13.0",
-    "pyyaml>=6.0",
-    "python-dotenv>=1.0",
-    "textual>=0.60.0",
-    "questionary>=2.0",
+    "anthropic>=0.40.0,<3",
+    "rich>=13.3",
+    "pyyaml>=6.0,<7",
+    "python-dotenv>=1.0,<2",
+    "textual>=7.0,<9",
+    "questionary>=2.0,<3",
     # google-auth is NOT listed here — it is pulled in transitively by
     # anthropic[vertex] and is only needed for the Vertex AI provider.
     # See the [vertex] optional below.
