@@ -151,12 +151,28 @@ A wasted turn costs ~50× more than sending the file would have. Fix the mechani
 - The orchestrator executes each requested call under the existing safety guards and returns the
   result — including rejection reasons, so the model self-corrects mid-turn. Iteration cap +
   in-loop budget enforcement; failed turns roll back their unapproved writes.
-- Final response remains the three-section XML contract; one approval gate per turn, unchanged.
+- Final response remained the three-section XML contract (replaced in Phase 2); one approval gate per turn, unchanged.
 - Dev-log/outcome "Files:" lines ground-truthed from applied operations, not model claims.
 
-### Phase 2: Structured output for the plan contract
-- Replace regex-parsed `<plan_diff>` / `<outcome_summary>` with provider structured output
-  (Gemini `response_schema` / Anthropic tool-forced JSON); delete `prompts/parser.py` regexes.
+### Phase 2: Structured output for the plan contract ✅ (2026-12-19, mock-verified)
+- Plan reports are **submission tools** with schemas (`prompts/structured.py`): the builder ends
+  every turn with `submit_turn`, the architect with `submit_plan` (init) or `submit_replan`
+  (escalation). The engine validates the input and builds the same `ParsedResponse`/plan objects
+  the rest of the loop already used.
+- Tools rather than `response_schema` / forced `tool_choice`: tool use already works on both
+  providers through `ModelConversation`, so the router is unchanged, and forcing a tool is
+  incompatible with Anthropic extended thinking. The tool is offered, not forced.
+- Invalid submissions go back to the model as a tool error listing every problem (builder: within
+  the turn's tool budget; architect: one correction round). Truncated submissions raise the
+  output cap instead of asking for a correction.
+- Builder progress is a list of task texts plus an optional phase number, not a markdown block —
+  the phase heading can no longer be misread from task text. Architect phases are task objects
+  the engine renders as checkboxes, so a non-checkbox task list is impossible.
+- `prompts/parser.py` is **kept as the fallback** for a model that answers in text instead of
+  calling its tool; every report is audited as `structured_output` with outcome `structured`,
+  `rejected` or `legacy_xml`. Delete the regexes once live runs show `legacy_xml` never fires.
+- Not yet verified against a live provider (no API spend for this change); Gemini acceptance of
+  the nested schemas is the main thing a first live run should confirm.
 
 ### Phase 3: Engine-side verification drives auto mode
 - A task is "done" only on engine evidence: applied file ops, tests when present, and a cheap

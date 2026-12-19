@@ -71,6 +71,38 @@ class TestSmartMockLegs:
         assert "<task_result>" in r.content[0].text
 
 
+    def test_second_leg_calls_submit_turn_when_offered(self):
+        client = SmartMockClient()
+        tools = [{"name": "write_file"}, {"name": "submit_turn"}]
+        client.messages.create(messages=[{"role": "user", "content": "p"}], tools=tools)
+        r = client.messages.create(
+            messages=[
+                {"role": "user", "content": "p"},
+                {"role": "assistant", "content": []},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "mock_tu_0",
+                         "content": "OK", "is_error": False}
+                    ],
+                },
+            ],
+            tools=tools,
+        )
+        assert r.content[0].type == "tool_use"
+        assert r.content[0].name == "submit_turn"
+        assert r.content[0].input["completed_tasks"] == ["create Todo model"]
+        assert r.content[0].input["files_changed"] == ["src/models.py"]
+
+    def test_architect_tools_get_submissions_not_file_ops(self):
+        client = SmartMockClient()
+        for name in ("submit_plan", "submit_replan"):
+            r = client.messages.create(
+                messages=[{"role": "user", "content": "p"}], tools=[{"name": name}]
+            )
+            assert [b.name for b in r.content] == [name]
+
+
 # ======================================================================
 # Orchestrator end-to-end (PROVIDER=mock)
 # ======================================================================

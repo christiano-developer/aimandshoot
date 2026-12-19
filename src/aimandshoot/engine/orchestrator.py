@@ -26,6 +26,7 @@ import os
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 from ..ui.approvals import (
@@ -43,6 +44,20 @@ from ..state.audit import (
 from ..ui.dashboard import Dashboard
 from ..log import get_logger
 from ..prompts.parser import ParseError, parse_response
+from ..prompts.structured import (
+    SUBMIT_PLAN,
+    SUBMIT_PLAN_TOOL,
+    SUBMIT_REPLAN,
+    SUBMIT_REPLAN_TOOL,
+    SUBMIT_TURN,
+    SUBMIT_TURN_TOOL,
+    StructuredOutputError,
+    parse_plan_submission,
+    parse_replan_submission,
+    parse_turn_submission,
+    plan_from_legacy_init_xml,
+    plan_from_legacy_replan_xml,
+)
 from ..state.plan_store import PlanStore
 from ..providers.router import (
     OPUS,
@@ -52,7 +67,6 @@ from ..providers.router import (
     RouterConfig,
     RouterError,
     ToolResultMessage,
-    call_model,
     effort_params,
 )
 from .sandbox import (
@@ -81,6 +95,27 @@ from ..tools.write_file import write_file
 log = get_logger(__name__)
 
 _TASK_LINE_RE = re.compile(r"^[ \t]*-\s+\[([x> ])\]\s*(.*)$", re.MULTILINE)
+
+# How the architect returns a plan at init. The plan is a structured
+# submission (prompts/structured.py), not XML the engine scrapes back out.
+_SUBMIT_PLAN_INSTRUCTIONS = (
+    "Finish by calling the submit_plan tool exactly once with:\n"
+    "  stack         detected stack, e.g. Python/FastAPI/pytest\n"
+    "  test_command  e.g. python -m pytest tests/ -x -q (empty string if none)\n"
+    "  master_plan   full master_plan.md content (markdown)\n"
+    "  phases        every phase: number, title, optional notes, and tasks —\n"
+    "                each task is {description, optional details, done}\n"
+    "  next_task     name and description of the first task to execute\n"
+    "If submit_plan is rejected, read the errors, fix them and call it again."
+)
+
+
+def _rejection_message(err: StructuredOutputError) -> str:
+    """What a model is told when its submission fails validation — every
+    problem at once, so one correction can fix them all."""
+    lines = [f"{err.tool} rejected — fix these and call {err.tool} again:"]
+    lines += [f"- {p}" for p in err.problems]
+    return "\n".join(lines)
 
 
 def _checkbox_tasks(text: str) -> list:
@@ -252,7 +287,103 @@ class Orchestrator:
     @staticmethod
     def _is_truncated(response) -> bool:
         """True when the model stopped because it hit the output-token cap."""
+        if response is None:
+            return False
         return (response.stop_reason or "").upper() in ("MAX_TOKENS", "LENGTH")
+
+    #: Correction rounds an architect gets after a rejected submission.
+    _MAX_SUBMIT_REPAIRS = 1
+
+    def _architect_submission(self, prompt: str, tool: dict, parse, turn: int):
+        """One architect call that should end in a call to `tool`.
+
+        The architect gets a conversation with exactly one tool — its
+        submission tool — and the input it submits is validated by `parse`
+        (prompts/structured.py). An invalid submission is answered with the
+        validation errors so the architect can correct it, up to
+        `_MAX_SUBMIT_REPAIRS` times; a truncated one is not, because the same
+        cap would cut the correction off too.
+
+        Returns a namespace with `plan` (None when the architect answered in
+        text instead — the caller falls back to the legacy XML parser),
+        `response` (the last model response) and `cost` (all calls summed).
+        Raises RouterError/AuthError from the router, and StructuredOutputError
+        (with `.response` attached) when no valid submission arrives.
+        """
+        router_cfg = self._router_config()
+        router_cfg.tools = [tool]
+        convo = ModelConversation(
+            self.config.architect_model,
+            config=router_cfg,
+            api_key=self.config.api_key,
+        )
+        response = convo.start(prompt)
+        cost = self._record_architect_call(turn, response)
+
+        repairs = 0
+        while True:
+            call = next((tc for tc in response.tool_calls if tc.name == tool["name"]), None)
+            if call is None:
+                return SimpleNamespace(plan=None, response=response, cost=cost)
+            try:
+                plan = parse(call.input)
+            except StructuredOutputError as e:
+                self._audit_structured(tool["name"], "rejected", e.problems)
+                if repairs >= self._MAX_SUBMIT_REPAIRS or self._is_truncated(response):
+                    e.response = response
+                    raise
+                repairs += 1
+                self.dashboard.print(
+                    f"[yellow]Architect's {tool['name']} was rejected "
+                    f"({len(e.problems)} problem(s)) — asking for a correction.[/yellow]"
+                )
+                response = convo.send_tool_results(
+                    [
+                        ToolResultMessage(
+                            tc.id,
+                            tc.name,
+                            _rejection_message(e)
+                            if tc is call
+                            else f"Unknown tool {tc.name!r} — only {tool['name']} is available.",
+                            is_error=True,
+                        )
+                        for tc in response.tool_calls
+                    ]
+                )
+                cost += self._record_architect_call(turn, response)
+                continue
+            self._audit_structured(tool["name"], "structured")
+            return SimpleNamespace(plan=plan, response=response, cost=cost)
+
+    def _record_architect_call(self, turn: int, response) -> float:
+        record_turn_cost(
+            self.store,
+            turn,
+            self.config.architect_model,
+            response.input_tokens,
+            response.output_tokens,
+            response.cost,
+            response.cache_write_tokens,
+            response.cache_read_tokens,
+        )
+        return response.cost
+
+    def _audit_structured(
+        self, tool: str, outcome: str, problems: Optional[list] = None
+    ) -> None:
+        """Record which path a model's plan report took: "structured" (a
+        valid submission), "rejected" (invalid, with the problems) or
+        "legacy_xml" (no submission; the XML fallback parsed text). Watching
+        this in audit.jsonl is how to tell when the fallback can be deleted."""
+        payload: dict = {"tool": tool, "outcome": outcome}
+        if problems:
+            payload["problems"] = problems[:20]
+        try:
+            self.store.append_audit("structured_output", payload)
+        except Exception:
+            log.exception("failed to audit structured output")
+        if outcome == "legacy_xml":
+            log.warning("%s was not called — fell back to the legacy XML parser", tool)
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -293,12 +424,12 @@ class Orchestrator:
                 f"RECONCILE THE PLAN WITH WHAT ALREADY EXISTS. The source above is "
                 f"the project's real current state, so decide for every task you "
                 f"write whether that code already satisfies it:\n"
-                f'  already satisfied -> "- [x] task description"\n'
-                f'  still to be done  -> "- [ ] task description"\n'
-                f"Each unchecked box costs a full model turn, so leaving finished "
-                f"work unchecked makes the run spend turns rediscovering it. If the "
+                f"  already satisfied -> done: true\n"
+                f"  still to be done  -> done: false\n"
+                f"Each open task costs a full model turn, so leaving finished "
+                f"work open makes the run spend turns rediscovering it. If the "
                 f"existing code already meets the whole goal, say so in the master "
-                f"plan and check every box.\n\n"
+                f"plan and mark every task done.\n\n"
                 f"Identify the test command for this project if not already obvious.\n\n"
                 f"Common test commands:\n"
                 f"  Python/pytest:     python -m pytest tests/ -x -q\n"
@@ -307,23 +438,11 @@ class Orchestrator:
                 f"  Go:                go test ./...\n"
                 f"  Ruby/RSpec:        bundle exec rspec\n"
                 f"  Rust:              cargo test\n\n"
-                f"Every phase subplan MUST list its tasks as markdown "
-                f'checkboxes ("- [ ] task description"), one per task — '
-                f"progress is tracked by counting these checkboxes, and any "
-                f"other list format shows as zero tasks.\n\n"
-                f"Respond with exactly:\n"
-                f"<task_result>\n"
-                f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
-                f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
-                f"<master_plan>full master_plan.md content</master_plan>\n"
-                f"<subplans>\n"
-                f'<phase number="1">phase1.md content</phase>\n'
-                f"</subplans>\n"
-                f"</task_result>\n"
-                f"<plan_diff><master_plan_changed>true</master_plan_changed>"
-                f"<next_task>first task name and description</next_task></plan_diff>\n"
-                f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
-                f"<files_changed></files_changed></outcome_summary>"
+                f"Give every task of a phase as its own entry in that "
+                f"phase's tasks list — progress is tracked per task, so a "
+                f"task that is really several steps should be several "
+                f"entries.\n\n"
+                f"{_SUBMIT_PLAN_INSTRUCTIONS}"
             )
         else:
             stack_hint = f"\nTech stack preference: {stack}" if stack else ""
@@ -346,53 +465,36 @@ class Orchestrator:
                 f"  Ruby/RSpec:        bundle exec rspec\n"
                 f"  Rust:              cargo test\n"
                 f"  No tests yet:      (leave empty)\n\n"
-                f"Every phase subplan MUST list its tasks as markdown "
-                f'checkboxes ("- [ ] task description"), one per task — '
-                f"progress is tracked by counting these checkboxes, and any "
-                f"other list format shows as zero tasks.\n\n"
-                f"Respond with exactly:\n"
-                f"<task_result>\n"
-                f"<stack>detected stack e.g. Python/FastAPI/pytest</stack>\n"
-                f"<test_command>e.g. python -m pytest tests/ -x -q</test_command>\n"
-                f"<master_plan>full master_plan.md content</master_plan>\n"
-                f"<subplans>\n"
-                f'<phase number="1">phase1.md content</phase>\n'
-                f"</subplans>\n"
-                f"</task_result>\n"
-                f"<plan_diff><master_plan_changed>true</master_plan_changed>"
-                f"<next_task>first task name and description</next_task></plan_diff>\n"
-                f"<outcome_summary><what_was_done>Initial plan created.</what_was_done>"
-                f"<files_changed></files_changed></outcome_summary>"
+                f"Give every task of a phase as its own entry in that "
+                f"phase's tasks list — progress is tracked per task, so a "
+                f"task that is really several steps should be several "
+                f"entries.\n\n"
+                f"{_SUBMIT_PLAN_INSTRUCTIONS}"
             )
 
         try:
-            router_cfg = self._router_config()
-            response = call_model(
-                prompt,
-                self.config.architect_model,
-                config=router_cfg,
-                api_key=self.config.api_key,
+            result = self._architect_submission(
+                prompt, SUBMIT_PLAN_TOOL, parse_plan_submission, turn=0
             )
         except RouterError as e:
             self.dashboard.stop()
             raise RuntimeError(f"Failed to call architect for init: {e}") from e
-
-        record_turn_cost(
-            self.store,
-            0,
-            self.config.architect_model,
-            response.input_tokens,
-            response.output_tokens,
-            response.cost,
-            response.cache_write_tokens,
-            response.cache_read_tokens,
-        )
+        except StructuredOutputError as e:
+            self.dashboard.stop()
+            raise RuntimeError(
+                f"The architect's plan did not match the plan schema: {e}"
+            ) from e
 
         self.dashboard.print(
-            f"[bold]Architect plan received.[/bold] Cost: ${response.cost:.4f}"
+            f"[bold]Architect plan received.[/bold] Cost: ${result.cost:.4f}"
         )
         self.dashboard.stop()
-        self._apply_init_plan(response.text)
+        plan = result.plan
+        if plan is None:
+            # No submit_plan call — fall back to the pre-Phase-2 XML contract.
+            plan = plan_from_legacy_init_xml(result.response.text)
+            self._audit_structured(SUBMIT_PLAN, "legacy_xml")
+        self._apply_init_plan(plan)
         self.store.update_session(status="idle", opus_call_count=1)
 
     def run(self) -> None:
@@ -603,12 +705,16 @@ class Orchestrator:
         # Call model — a builder turn is a native tool-use conversation: the
         # model reads and edits files via tools, sees every result (including
         # rejection reasons, so it can correct itself mid-turn), and finishes
-        # with the three-section XML response.
+        # by calling submit_turn with its structured plan report.
         tool_cfg = self._make_tool_config(turn)
         file_diffs: list = []
+        parsed = None
+        submit_problems: list = []
         try:
             router_cfg = self._router_config()
-            router_cfg.tools = builder_tool_schemas(self.config.bash_allow)
+            router_cfg.tools = builder_tool_schemas(self.config.bash_allow) + [
+                SUBMIT_TURN_TOOL
+            ]
             convo = ModelConversation(
                 self.config.builder_model,
                 config=router_cfg,
@@ -622,17 +728,38 @@ class Orchestrator:
 
             iterations = 0
             while response.tool_calls and iterations < self._MAX_TOOL_ITERATIONS:
+                # File tools run first, in order; a submission in the same
+                # response is judged after them, so it reports on the
+                # finished work.
+                work = [tc for tc in response.tool_calls if tc.name != SUBMIT_TURN]
+                submits = [tc for tc in response.tool_calls if tc.name == SUBMIT_TURN]
+                results = {
+                    id(tc): self._run_builder_tool(tc, tool_cfg, turn, file_diffs)
+                    for tc in work
+                }
+                if submits:
+                    try:
+                        parsed = parse_turn_submission(submits[-1].input)
+                    except StructuredOutputError as e:
+                        submit_problems = e.problems
+                        self._audit_structured(SUBMIT_TURN, "rejected", e.problems)
+                        if self._is_truncated(response):
+                            break  # cut off mid-submission — handled below
+                        for tc in submits:
+                            results[id(tc)] = ToolResultMessage(
+                                tc.id, tc.name, _rejection_message(e), is_error=True
+                            )
+                    else:
+                        self._audit_structured(SUBMIT_TURN, "structured")
+                        break
                 iterations += 1
-                results = [
-                    self._run_builder_tool(tc, tool_cfg, turn, file_diffs)
-                    for tc in response.tool_calls
-                ]
+                ordered = [results[id(tc)] for tc in response.tool_calls]
                 if iterations >= self._MAX_TOOL_ITERATIONS:
-                    results[-1].output += (
-                        "\n\n[Tool budget for this turn is exhausted — reply "
-                        "with the three XML sections now, no more tool calls.]"
+                    ordered[-1].output += (
+                        "\n\n[Tool budget for this turn is exhausted — call "
+                        "submit_turn now, no more file tool calls.]"
                     )
-                response = convo.send_tool_results(results)
+                response = convo.send_tool_results(ordered)
                 self._record_builder_call(turn, response)
                 # A runaway tool loop must not burn the session budget
                 # silently between the per-turn checks in the main loop.
@@ -641,6 +768,19 @@ class Orchestrator:
                     self.config.budget_limit,
                     self.config.alert_threshold,
                 )
+            else:
+                # Loop ended without breaking: the final response may carry a
+                # submission the cap stopped us answering — accept it if valid,
+                # but only on its own: file tools beside it never ran, so a
+                # report on their work would be a report on nothing.
+                last_submits = [tc for tc in response.tool_calls if tc.name == SUBMIT_TURN]
+                if last_submits and len(last_submits) == len(response.tool_calls):
+                    try:
+                        parsed = parse_turn_submission(last_submits[-1].input)
+                        self._audit_structured(SUBMIT_TURN, "structured")
+                    except StructuredOutputError as e:
+                        submit_problems = e.problems
+                        self._audit_structured(SUBMIT_TURN, "rejected", e.problems)
         except AuthError as e:
             # Retrying or replanning cannot fix a rejected credential — stop
             # the run and say why, without spending the task's retry budget.
@@ -655,51 +795,79 @@ class Orchestrator:
             self._discard_unapproved_writes()
             return True
 
-        if response.tool_calls:
-            record_failure(
-                self.store,
-                task_name,
-                f"Used all {self._MAX_TOOL_ITERATIONS} tool iterations without "
-                "producing the final three-section response.",
-            )
+        if parsed is None and response.tool_calls:
+            if submit_problems and self._is_truncated(response):
+                reason = (
+                    "Response truncated at the output-token cap mid-submit_turn "
+                    f"({response.output_tokens} output tokens). The cap has been "
+                    "raised for the retry — keep the response focused."
+                )
+                self._output_token_boost = min(self._output_token_boost + 1, 2)
+            elif submit_problems:
+                reason = (
+                    f"submit_turn was still invalid after {self._MAX_TOOL_ITERATIONS} "
+                    "tool iterations: " + "; ".join(submit_problems)
+                )
+            else:
+                reason = (
+                    f"Used all {self._MAX_TOOL_ITERATIONS} tool iterations without "
+                    "calling submit_turn."
+                )
+            record_failure(self.store, task_name, reason)
             self.dashboard.print(
-                "[red]Builder exhausted the tool-call budget without a final "
-                "response — retrying the task.[/red]"
+                "[red]Builder ended the turn without a valid submit_turn — "
+                "retrying the task.[/red]"
             )
             self._discard_unapproved_writes()
             return True
 
-        # Parse
-        self.dashboard.update_status(operation="parsing response...")
-        try:
-            parsed = parse_response(response.text)
+        # Parse — a valid submission is already parsed; plain text means the
+        # model skipped submit_turn, and the legacy XML parser is the fallback.
+        if parsed is not None:
             self._output_token_boost = 0
-        except ParseError as e:
-            if self._is_truncated(response):
-                self._output_token_boost = min(self._output_token_boost + 1, 2)
-                record_failure(
-                    self.store,
-                    task_name,
-                    "Response truncated at the output-token cap "
-                    f"({response.output_tokens} output tokens, "
-                    f"stop_reason={response.stop_reason}). The cap has been "
-                    "raised for the retry — keep the response focused.",
-                )
-                self.dashboard.print(
-                    f"[yellow]Response truncated at the output-token cap "
-                    f"(stop_reason={response.stop_reason}) — raising the cap "
-                    f"and retrying.[/yellow]"
-                )
-            else:
-                record_failure(self.store, task_name, f"Parse error: {e}")
-                self.dashboard.print(f"[red]Parse error: {e}[/red]")
-            self._discard_unapproved_writes()
-            return True
+        else:
+            self.dashboard.update_status(operation="parsing response...")
+            try:
+                parsed = parse_response(response.text)
+                self._output_token_boost = 0
+                self._audit_structured(SUBMIT_TURN, "legacy_xml")
+            except ParseError as e:
+                if self._is_truncated(response):
+                    self._output_token_boost = min(self._output_token_boost + 1, 2)
+                    record_failure(
+                        self.store,
+                        task_name,
+                        "Response truncated at the output-token cap "
+                        f"({response.output_tokens} output tokens, "
+                        f"stop_reason={response.stop_reason}). The cap has been "
+                        "raised for the retry — keep the response focused.",
+                    )
+                    self.dashboard.print(
+                        f"[yellow]Response truncated at the output-token cap "
+                        f"(stop_reason={response.stop_reason}) — raising the cap "
+                        f"and retrying.[/yellow]"
+                    )
+                else:
+                    record_failure(
+                        self.store,
+                        task_name,
+                        f"No submit_turn call, and the text reply was not "
+                        f"parseable either: {e}. Finish every turn by calling "
+                        "submit_turn.",
+                    )
+                    self.dashboard.print(
+                        f"[red]No submit_turn and unparseable reply: {e}[/red]"
+                    )
+                self._discard_unapproved_writes()
+                return True
 
         # Legacy fallback: the tool loop is the primary path for file work,
         # but a model that still emits inline <write_file>/<str_replace>
-        # blocks in task_result gets them applied too.
-        file_diffs += self._apply_file_changes(turn, parsed)
+        # blocks in a text reply gets them applied too. Never for a
+        # structured submission — its summary is prose, and code quoted in
+        # it must not turn into a write.
+        if not getattr(parsed, "structured", False):
+            file_diffs += self._apply_file_changes(turn, parsed)
         if not file_diffs:
             log.info(
                 "Turn %d made no file changes — task_result head: %s",
@@ -862,13 +1030,10 @@ class Orchestrator:
             reason=reason,
         )
 
+        turn = self.store.read_session().get("turn", 0)
         try:
-            router_cfg = self._router_config()
-            response = call_model(
-                assembled.text,
-                self.config.architect_model,
-                config=router_cfg,
-                api_key=self.config.api_key,
+            result = self._architect_submission(
+                assembled.text, SUBMIT_REPLAN_TOOL, parse_replan_submission, turn=turn
             )
         except AuthError as e:
             log.error("authentication failed during escalation: %s", e)
@@ -878,60 +1043,71 @@ class Orchestrator:
             log.error("architect call failed: %s", e)
             self._abort(f"Architect call failed — {e}")
             return False
-
-        turn = self.store.read_session().get("turn", 0)
-        record_turn_cost(
-            self.store,
-            turn,
-            self.config.architect_model,
-            response.input_tokens,
-            response.output_tokens,
-            response.cost,
-            response.cache_write_tokens,
-            response.cache_read_tokens,
-        )
-
-        # Show replan summary in TUI status panel
-        snippet = response.text[:500].replace("\n", " ")
-        self.dashboard.update_status(operation=f"Architect replan ready: {snippet[:80]}")
-
-        # The approval decision already came through the TUI (key 'o' + y/n confirm)
-        # so we auto-apply here — user already confirmed in the TUI before this ran
-        # (decision 'o' only reaches here after TUI replan confirmation)
-
-        try:
-            parsed = parse_response(response.text)
-            self._output_token_boost = 0
-            active_phase = self.store.read_session().get("active_phase", 1)
-            if parsed.plan_diff.subplan_update:
-                self.store.write_subplan(active_phase, parsed.plan_diff.subplan_update)
-            if (
-                parsed.plan_diff.master_plan_changed
-                and parsed.plan_diff.master_plan_update
-            ):
-                self.store.write_master_plan(parsed.plan_diff.master_plan_update)
-            if parsed.plan_diff.next_task:
-                self.store.write_current_task(parsed.plan_diff.next_task)
-        except ParseError as e:
-            # Never write an unparseable response into the plan store — a raw
-            # dump as current_task.md poisons every later prompt.
-            log.warning(
-                "Architect replan unparseable (stop_reason=%s): %s",
-                response.stop_reason,
-                response.text[:500],
-            )
-            if self._is_truncated(response):
+        except StructuredOutputError as e:
+            if self._is_truncated(getattr(e, "response", None)):
+                # Cut off mid-submission: a bigger cap fixes it, a correction
+                # round at the same cap would not.
                 self._output_token_boost = min(self._output_token_boost + 1, 2)
                 self.dashboard.print(
                     "[yellow]Architect replan truncated at the output-token "
                     "cap — raising the cap and retrying the escalation.[/yellow]"
                 )
                 return True  # retries stay exhausted → escalates again
+            # A submission that is still wrong after its correction round is
+            # never written — a half-valid plan poisons every later prompt.
             self.dashboard.print(
-                f"[red]Architect replan unparseable ({e}) — keeping the "
-                "current task and stopping. Review and resume.[/red]"
+                f"[red]Architect replan did not match the replan schema "
+                f"({e}) — keeping the current plan and stopping. Review and "
+                "resume.[/red]"
             )
             return False
+        response = result.response
+
+        # Show replan summary in TUI status panel
+        snippet = (
+            result.plan.summary if result.plan is not None else response.text
+        )[:500].replace("\n", " ")
+        self.dashboard.update_status(operation=f"Architect replan ready: {snippet[:80]}")
+
+        # The approval decision already came through the TUI (key 'o' + y/n confirm)
+        # so we auto-apply here — user already confirmed in the TUI before this ran
+        # (decision 'o' only reaches here after TUI replan confirmation)
+
+        active_phase = self.store.read_session().get("active_phase", 1)
+        plan = result.plan
+        if plan is None:
+            try:
+                # No submit_replan call — the pre-Phase-2 XML contract.
+                plan = plan_from_legacy_replan_xml(response.text, active_phase)
+                self._audit_structured(SUBMIT_REPLAN, "legacy_xml")
+            except ParseError as e:
+                # Never write an unparseable response into the plan store — a raw
+                # dump as current_task.md poisons every later prompt.
+                log.warning(
+                    "Architect replan unparseable (stop_reason=%s): %s",
+                    response.stop_reason,
+                    response.text[:500],
+                )
+                if self._is_truncated(response):
+                    self._output_token_boost = min(self._output_token_boost + 1, 2)
+                    self.dashboard.print(
+                        "[yellow]Architect replan truncated at the output-token "
+                        "cap — raising the cap and retrying the escalation.[/yellow]"
+                    )
+                    return True  # retries stay exhausted → escalates again
+                self.dashboard.print(
+                    f"[red]Architect replan unparseable ({e}) — keeping the "
+                    "current task and stopping. Review and resume.[/red]"
+                )
+                return False
+
+        self._output_token_boost = 0
+        if plan.master_plan:
+            self.store.write_master_plan(plan.master_plan)
+        for phase in plan.phases:
+            self.store.write_subplan(phase.number, phase.markdown)
+        if plan.next_task:
+            self.store.write_current_task(plan.next_task)
 
         reset_retry(self.store, task_name)
         return True
@@ -1563,45 +1739,21 @@ class Orchestrator:
                 return line[:60]
         return "unnamed_task"
 
-    def _apply_init_plan(self, response_text: str) -> None:
-        master_match = re.search(
-            r"<master_plan>(.*?)</master_plan>", response_text, re.DOTALL
-        )
-        if master_match:
-            self.store.write_master_plan(master_match.group(1).strip())
+    def _apply_init_plan(self, plan) -> None:
+        """Write a fresh plan to the store and point the run at its first
+        open task. `plan` is an ArchitectPlan; a raw response string is still
+        accepted and read with the legacy XML fallback."""
+        if isinstance(plan, str):
+            plan = plan_from_legacy_init_xml(plan)
 
-        for phase_match in re.finditer(
-            r'<phase\s+number="(\d+)">(.*?)</phase>',
-            response_text,
-            re.DOTALL,
-        ):
-            self.store.write_subplan(
-                int(phase_match.group(1)),
-                phase_match.group(2).strip(),
-            )
+        if plan.master_plan:
+            self.store.write_master_plan(plan.master_plan)
+        for phase in plan.phases:
+            self.store.write_subplan(phase.number, phase.markdown)
 
-        next_match = re.search(
-            r"<next_task>(.*?)</next_task>", response_text, re.DOTALL
-        )
-        next_task = next_match.group(1).strip() if next_match else ""
-
-        # Extract stack and test_command detected by Opus
-        stack = ""
-        stack_match = re.search(r"<stack>(.*?)</stack>", response_text, re.DOTALL)
-        if stack_match:
-            stack = stack_match.group(1).strip()
-
-        test_command = ""
-        tc_match = re.search(
-            r"<test_command>(.*?)</test_command>", response_text, re.DOTALL
-        )
-        if tc_match:
-            test_command = tc_match.group(1).strip()
-            # Models sometimes answer "no tests" as a shell comment
-            # ("# No automated tests…") — that would run as a silent no-op
-            # and report tests as passed. Treat it as no test command.
-            if test_command.startswith("#"):
-                test_command = ""
+        next_task = plan.next_task or ""
+        stack = plan.stack
+        test_command = plan.test_command
 
         # Only override config test_command if Opus detected one and
         # the user hasn't explicitly set one in config.yaml

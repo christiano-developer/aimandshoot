@@ -64,20 +64,26 @@ MIN_SECTION_TOKENS = 50
 # ---------------------------------------------------------------------------
 
 
+# The response contract is a tool call, not free text (roadmap Phase 2): the
+# builder finishes by calling `submit_turn`, whose input the engine validates
+# against a schema (prompts/structured.py). The field list is repeated here
+# because models omit fields they were never told exist — tool descriptions
+# alone were not enough for the XML contract either.
 _RESPONSE_CONTRACT = """\
-  <task_result>
-  explanation of the work done this turn
-  </task_result>
-  <plan_diff>
-  <subplan_update>the tasks whose state changed this turn, copied verbatim from the phase checklist and marked "- [x]" (the full checklist is fine too; task text must match the plan exactly)</subplan_update>
-  <next_task>name and description of the next task to execute (omit ONLY when every task in every phase is checked)</next_task>
-  </plan_diff>
-  <outcome_summary>
-  <what_was_done>one-sentence summary of this turn</what_was_done>
-  <files_changed>comma-separated paths of the files you created or edited</files_changed>
-  <decisions_locked>design decisions future turns must respect (optional)</decisions_locked>
-  <flag>blocking ambiguity, only if you are blocked (optional)</flag>
-  </outcome_summary>"""
+  summary          explanation of the work done this turn
+  completed_tasks  every task you finished or verified this turn, each copied verbatim from the phase checklist without its "- [ ]" checkbox (text must match the plan exactly; [] if none)
+  phase            the phase those tasks belong to (omit for the active phase)
+  next_task        name and description of the next task (omit ONLY when every task in every phase is checked)
+  what_was_done    one-sentence summary of this turn
+  files_changed    paths of the files you created or edited
+  decisions_locked design decisions future turns must respect (optional)
+  flag             blocking ambiguity, only if you are blocked (optional)"""
+
+_REPLAN_CONTRACT = """\
+  summary      what you changed and why
+  master_plan  replacement master_plan.md content (omit to keep the current one)
+  phases       each phase you rewrote, in full: number, title, optional notes, and tasks (description, optional details, done)
+  next_task    name and description of the next task to execute"""
 
 
 def get_default_constraints(stack: str = "", role: str = "builder") -> str:
@@ -85,25 +91,25 @@ def get_default_constraints(stack: str = "", role: str = "builder") -> str:
 
     role="builder" includes the tool-use rules (the builder works on files
     via native tools); role="architect" omits them — the architect only
-    plans and has no tools."""
+    plans, and its one tool is its submission."""
     if role == "builder":
         base = f"""\
 - Work on files with the provided tools: read_file, list_files, write_file, str_replace, run_bash.
 - ALWAYS read_file before editing with str_replace — old_str must be copied verbatim from the current file content and must appear exactly once.
 - Use str_replace for edits to existing files; write_file only for new files or full rewrites.
 - If a tool call is rejected, read the error, adjust, and retry — never claim success for a rejected operation.
-- If the existing code already satisfies the task, do NOT rewrite it: verify by reading the files, then check that task off in <subplan_update>. Checking boxes is how progress is recorded — you may check off several at once when you have verified several.
+- If the existing code already satisfies the task, do NOT rewrite it: verify by reading the files, then list that task in completed_tasks. Checking boxes is how progress is recorded — you may check off several at once when you have verified several.
 - Never write to plans/ or .aimandshoot/ — the orchestrator's state is read-only for you.
-- If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
-- When the task's work is complete, stop calling tools and reply with exactly three XML sections:
+- If you encounter genuine ambiguity that blocks task completion, set flag in submit_turn.
+- When the task's work is complete, stop calling file tools and call the submit_turn tool exactly once with:
 {_RESPONSE_CONTRACT}
-- Do not include prose outside those three XML sections in your final reply."""
+- If submit_turn is rejected, read the errors, fix them and call it again."""
     else:
         base = f"""\
-- If you encounter genuine ambiguity that blocks task completion, set <flag> in your outcome_summary.
-- Reply with exactly three XML sections, in this structure:
-{_RESPONSE_CONTRACT}
-- Do not include prose outside those three XML sections."""
+- Finish by calling the submit_replan tool exactly once with:
+{_REPLAN_CONTRACT}
+- Every task in a phase you rewrite is a separate entry; mark done=true only for work that is already finished.
+- If submit_replan is rejected, read the errors, fix them and call it again."""
 
     s = stack.lower()
     if "python" in s or not s:
@@ -228,7 +234,7 @@ def assemble_prompt(
             constraints_raw
             + "\n\nHARD CONSTRAINTS set by the human — these override the plan. "
             "If a task conflicts with one, do not do the task: say so in your "
-            "outcome_summary <flag>.\n"
+            "submit_turn flag field.\n"
             + user_constraints
         )
 
@@ -539,13 +545,13 @@ def _role_header(role: str, turn: int) -> str:
         return (
             "You are the Architect. "
             "Decompose goals into precise plans. "
-            "Produce only the three required XML sections in your response."
+            "Finish by calling the submit tool you are given."
         )
     return (
         "You are the Builder. "
         "Execute the current task precisely and completely. "
         "Use the provided tools to inspect and modify the project, then "
-        "finish with the three required XML sections."
+        "finish by calling submit_turn."
     )
 
 
