@@ -70,10 +70,11 @@ record how reality diverged from it.
 
 ## Commands
 
-The repo ships a `.venv` (Python 3.14). Activate it first: `source .venv/bin/activate`.
+Work in a `.venv` at the repo root (gitignored; the maintainer's is Python 3.14). On a fresh clone:
+`python3 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"`.
 The package uses a **`src/` layout** — code lives in `src/aimandshoot/` and is *not* importable from
 the repo root. Tests and the CLI both require an editable install (`pip install -e ".[dev]"`, already
-done in the shipped `.venv`); this is deliberate — every test run exercises the installed package.
+already done in a set-up `.venv`); this is deliberate — every test run exercises the installed package.
 
 ```bash
 # Install (editable) — Anthropic-only
@@ -90,15 +91,23 @@ python -m pytest tests/test_plan_store.py -q
 python -m pytest tests/test_router.py::test_call_model_retries -q
 python -m pytest tests/ -k "assembler" -q      # by keyword
 
-# Run the agent against a target project (no API key needed — scripted mock)
-PROVIDER=mock MOCK_MODE=realistic aimandshoot
+# A whole session with no API key: dev/simulated_api.py plays both the architect and the
+# builder (the PROVIDER=mock script covers builder turns only, so `init` gets no plan from it)
+mkdir /tmp/aas-demo && cd /tmp/aas-demo
+echo 'test_command: "python -m unittest discover -s tests -t ."' > config.yaml
+python /path/to/aimandshoot/dev/simulated_api.py init --goal "Build a temperature conversion module"
+python /path/to/aimandshoot/dev/simulated_api.py start      # any aimandshoot args pass through
+
+# Build and check the release artifacts (CI's `package` job does the same, then runs the
+# simulated session against the installed wheel)
+pip install build twine && python -m build && twine check --strict dist/*
 
 # Tail the runtime log
 tail -f ~/.config/aimandshoot/logs/aimandshoot.log
 ```
 
-There is **no linter/formatter configured** (no ruff/black/mypy). Match the existing style; don't add a
-tooling stack unless a task asks for it. `test_command` in `config.yaml` (`python -m pytest tests/ -x -q`)
+`ruff` is listed in the `dev` extra with a minimal `[tool.ruff]` config, but nothing enforces it and CI does
+not run it. Match the existing style; don't add a tooling stack unless a task asks for it. `test_command` in `config.yaml` (`python -m pytest tests/ -x -q`)
 is what the *agent* runs against a **target** project — it is not this repo's own CI command.
 
 > ⚠️ Two distinct test contexts. **This repo's tests** live in `tests/` and verify aimandshoot itself

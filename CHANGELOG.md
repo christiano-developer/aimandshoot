@@ -7,7 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
+## [0.1.0] — not yet released
+
+First release. Not yet tagged or published to PyPI.
+
+### Highlights
+- Architect/builder agent: an architect model writes a phased checkbox plan, a builder model
+  carries out one task per turn through native tool calls (`list_files`, `read_file`,
+  `write_file`, `str_replace`, `run_bash`), and every turn waits for human approval unless
+  `--auto` is set and its tests pass.
+- Providers: Anthropic, Claude on Vertex AI, Gemini (API and Vertex), and a scripted mock.
+- Full-screen Textual UI with diffs, test output, a settings screen, steering notes, standing
+  constraints and `/do` tasks.
+- Filesystem state that survives restarts, per-turn snapshots and rollback, budget limits, and an
+  audit log of every model call, file write and shell command.
+- Safety: secret files never read or written, plan store off-limits to the model, deny-by-default
+  shell allowlist, and seatbelt confinement for shell commands on macOS.
+
+### Release preparation
+- **README rewritten to match the code**: install from GitHub (PyPI marked as coming), quick
+  start, a no-key demo, providers, commands, UI keys and slash commands, configuration, safety,
+  development, project layout and known limitations. It previously said the project had no tests
+  and described a UI layout and safety model that have since changed.
+- **Dependency floors checked against the test suite.** `textual>=0.60` was too low: the UI uses
+  `textual.selection`, which older releases lack, and the copy test fails before 7.0. The floor
+  is now `textual>=7.0`, capped below 9; the other dependencies keep their floors (verified with
+  a lowest-versions install) and gain a cap at their next major.
+- **Package metadata for PyPI**: provider-neutral description, extra keywords and classifier,
+  and a `MANIFEST.in` so the sdist carries the changelog, docs, tests and dev tooling.
+- **`dev/simulated_api.py`**: runs the real CLI and UI against a simulated model API that plays
+  both the architect and the builder, so a whole session can be watched with no key and no
+  spend. `tests/test_simulated_session.py` runs the same scenario headless.
+- **CI builds the sdist and wheel**, runs `twine check --strict`, installs the wheel into a clean
+  environment and runs the simulated session against it.
+
+### Changes during 0.1.0 development
+
+#### Security
 - **Builder shell commands now run under kernel confinement (macOS seatbelt).** The allowlist
   added below bounds *which* commands run; it cannot bound what they *do*, because `npm test`
   runs whatever `package.json` says and `sh -c '…'` hides its work from analysis entirely.
@@ -60,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   These bound blast radius; they are not a sandbox. `npm test` still runs whatever
   `package.json` says.
 
-### Changed
+#### Changed
 - **The workspace is horizontal bands, not a two-pane split.** The session's numbers are
   short and many: stacked in a narrow right-hand column each needed its own row, `Operation`
   wrapped mid-sentence, and the plan sat below the fold. They now read left to right across
@@ -99,7 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Scrollbars are one cell wide**, dim, and unobtrusive — Textual's default of two read as
   a widget toolkit's furniture rather than a terminal tool.
 
-### Fixed
+#### Fixed
 - **A task typed with `/do` while a turn is running is no longer destroyed.** `/do` wrote
   `plans/current_task.md` from the UI thread; the turn that was finishing then rewrote the
   same file — with the model's next task, the next open subplan task, or nothing at all when
@@ -124,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required a separator, so a bare `# Phase 1` heading kept its whole text as the title and the
   renderer added its own prefix on top.
 
-### Added
+#### Added
 - **`/constraint <rule>` — a standing rule that applies to every turn.** Plain text in the
   prompt box is a *steering note*: it reaches one builder turn and is then cleared. That
   is the wrong lifetime for "no external dependencies", and a live run proved it by
@@ -136,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exited, so `/do` wrote `current_task.md` and nothing was left reading it — continuing
   meant quitting and re-entering the wizard. It now wakes the runner loop.
 
-### Changed
+#### Changed
 - **A replan tells the architect who asked and why.** `Decision.REPLAN` hardcoded
   `trigger="retry_exhausted"` and carried no reason, so a human asking for a different
   stack was indistinguishable from a builder that had failed the same task three times —
@@ -181,7 +217,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `outcomes/turn_NNNN.md` and `snapshots/turn_NNNN/` are keyed by turn, so restarting the
   count would overwrite the previous plan's records and leave rollback restoring a mix.
 
-### Fixed
+#### Fixed
 - **A turn that changes no files is no longer treated as a failure when it verified
   something.** Writing nothing is the correct answer when the code already satisfies the
   task, but auto mode recorded it as a retry — so a correct answer burned the retry budget
@@ -192,7 +228,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approval and the default $10 budget.
 - A goal shorter than five characters is rejected instead of being sent to the architect.
 
-### Fixed
+#### Fixed
 - **The phase pointer never advanced, and subplan updates overwrote the wrong phase.**
   `active_phase` only moved on turns where the model omitted `<next_task>` — live models
   supply it every turn, so the pointer stayed on phase 1 for whole sessions while each
@@ -217,7 +253,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is now recorded as a failed attempt and retried; manual mode still defers to the human
   but calls the no-op out.
 
-### Changed
+#### Changed
 - TUI visual style is flat and terminal-native: no background fills anywhere (the
   terminal's own background and theme show through) and square borders instead of rounded
   ones. The modal pager is full-bleed rather than a dimmed floating card — it is the one
@@ -225,7 +261,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Transcript lines keep their severity colour instead of rendering uniformly dim, so
   errors and warnings are distinguishable from routine progress.
 
-### Changed
+#### Changed
 - **Builder turns now edit files through a native tool-use loop.** The model calls
   `read_file` / `list_files` / `write_file` / `str_replace` / `run_bash` as provider-native
   tools (Anthropic `tool_use`, Gemini `function_call`); the orchestrator executes each call
@@ -242,7 +278,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after results), exercising the real pipeline offline; its script turn now derives from the
   session turn (a fresh client per call had silently pinned it to turn 1).
 
-### Fixed
+#### Fixed
 - Dev-log and outcome "Files:" lines now record the files actually applied this turn, not
   the model's `files_changed` claim — live runs logged files that were never written.
 - **A model omitting `<next_task>` no longer ends the project.** Plan advancement is now
@@ -291,7 +327,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - User-facing "Opus" naming replaced with role-based "architect" wording across the wizard,
   status panel, help text, and README — the labels were wrong for non-Anthropic sessions.
 
-### Added
+#### Added
 - The agent now maintains human-readable development logs inside the project it builds:
   `AI_LOG.md` (one block per approved turn — outcome, files, verification, decision, newest
   first) and `AGENTS.md` (one dated milestone line when a phase completes). Both are
@@ -322,7 +358,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Headless TUI test suite (Textual pilot, no new test dependencies).
 - MIT license, contribution guide, CI workflow, and full package metadata (open-source readiness pass).
 
-### Changed
+#### Changed
 - Credentials are now **project-local**: setup writes `<root>/.env.aas` (chmod 600, auto-added to the
   project `.gitignore`) instead of `~/.config/aimandshoot/.env`. Load precedence: real env >
   `.env.aas` > `.env` (legacy) > global file (legacy read-only fallback). `.env.example` renamed to
@@ -334,19 +370,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plan panel collapses fully completed phases to one line; budget shown as a progress bar.
 - `Escape` on the steering-note field now cancels editing without clearing a previously saved note.
 
-### Fixed
+#### Fixed
 - Hidden reject input no longer captures keystrokes at startup (`AUTO_FOCUS` disabled).
 - Plain-terminal approval menu no longer advertises the removed `[s]` Sandbox option.
 
-### Changed
+#### Changed
 - pipx (or `uv tool`) documented as the recommended install path for end users; plain `pip` relegated
   to development setups.
 
-## [0.1.0] — 2026-05
+#### Initial development version (2026-05)
 
-Initial development version.
-
-### Added
+##### Added
 - Two-model architecture: Opus (architect) plans, Sonnet (builder) executes; automatic Opus escalation on repeated failure.
 - Multi-provider router: Anthropic, Vertex AI, Google Gemini (single-model strategy), and a scripted mock provider.
 - Full-screen Textual TUI with live status, plan viewer, turn summaries, and approval menu.

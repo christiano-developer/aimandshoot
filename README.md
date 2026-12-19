@@ -1,300 +1,280 @@
 # aimandshoot
 
-**Structured episodic AI coding agent — an architect model plans, a builder model executes.**
+**A structured, episodic AI coding agent: an architect model plans, a builder model executes, and you approve every turn.**
 
-aimandshoot breaks large coding tasks into phased plans and executes them one turn at a time. The architect model decomposes your goal into a master plan with phases and tasks. The builder model executes each task, writing code, running tests, and reporting results. Defaults: Claude Opus/Sonnet on Anthropic, Gemini 3.1 Pro Preview/3.5 Flash on Google. You review every change before it's committed.
+aimandshoot turns a goal ("Build a FastAPI todo app with SQLite") into a phased plan of checkbox
+tasks, then works through it one turn at a time. Each turn the builder reads and edits files through
+native tool calls, the project's tests run, and you see the diff and the test result before
+anything is accepted. All state lives in plain files inside your project, so a session can be
+paused, resumed after a crash, and rolled back turn by turn.
 
-Per-turn prompt distillation keeps every prompt under 6K tokens regardless of project size. All state lives on the filesystem — sessions can be paused, resumed, and rolled back across process restarts.
+> **Status: alpha (0.1.0).** It runs on macOS and Linux with Python 3.10+. Shell-command
+> confinement is macOS-only for now; see [Known limitations](#known-limitations).
 
-## Features
+## What it does
 
-- **Two-model architecture** — the architect plans, the builder executes. Automatic escalation to the architect when the builder fails repeatedly.
-- **Full-screen TUI** — Live status dashboard, plan viewer, turn summaries, and approval menu powered by [Textual](https://textual.textualize.io/).
-- **Human-in-the-loop approval** — Review diffs, approve, reject with notes, pause, or force a replan before any change lands.
-- **Auto-pilot mode** — Skip manual approval when tests pass (`--auto`).
-- **File rollback** — Every file is snapshotted before edits. Roll back one turn or to any previous turn.
-- **Budget enforcement** — Set a USD spend limit per session. Alerts at configurable thresholds, hard stop at the limit.
-- **Prompt caching** — Three-block cache split (stable / per-phase / per-turn) reduces token costs on Anthropic.
-- **Sandbox mode** — Dry-run all file operations and bash commands without touching disk.
-- **Retry logic** — Failed tasks retry up to N times with failure context, then auto-escalate to the architect.
-- **Existing project support** — Scan an existing codebase and plan additions/changes on top of it.
-- **Audit trail** — Every model call, file write, and human decision is logged to `audit.jsonl`.
+- **Two roles.** The architect (Claude Opus or Gemini 3.1 Pro by default) writes the plan and
+  replans when asked or when the builder keeps failing. The builder (Claude Sonnet or Gemini 3.5
+  Flash) does one task per turn. Set both to the same model to run with one.
+- **Native tool use.** The builder calls `list_files`, `read_file`, `write_file`, `str_replace`
+  and `run_bash`. Rejected calls come back to it as errors it can fix in the same turn.
+- **You approve each turn.** A full-screen terminal UI shows the transcript, plan progress, cost
+  and settings. Approve, reject with a reason, view diffs and test output, edit in `$EDITOR`,
+  pause, or ask for a replan. `--auto` approves turns whose tests pass and stops for anything else.
+- **Rollback.** Files are snapshotted before every edit; roll back one turn or to any turn.
+- **Budget.** A per-session USD limit with an alert threshold and a hard stop.
+- **Guard rails.** Secret files are never written or read, the plan store is off-limits to the
+  model, writes stay inside the project, and shell commands are deny-by-default (see
+  [Safety](#safety)).
+- **Existing projects.** Run it in a codebase and the architect plans against the real source,
+  ticking off tasks the code already satisfies.
+- **Audit trail.** Every model call, file write, shell command and decision goes to
+  `.aimandshoot/audit.jsonl`.
 
-## Quick Start
+## Install
 
-### Install
-
-aimandshoot is a CLI tool — install it with [pipx](https://pipx.pypa.io/) (or
-[`uv tool`](https://docs.astral.sh/uv/guides/tools/)). This gives it its own isolated
-environment: its dependencies resolve cleanly against nothing, never touch your projects,
-and only the `aimandshoot` command lands on your PATH.
+aimandshoot is not on PyPI yet; install it from GitHub. A CLI tool is best installed with
+[pipx](https://pipx.pypa.io/) or [`uv tool`](https://docs.astral.sh/uv/guides/tools/), which give it
+its own environment and put only the `aimandshoot` command on your PATH.
 
 ```bash
-# From GitHub (PyPI release planned — will become `pipx install aimandshoot`):
 pipx install git+https://github.com/christiano-developer/aimandshoot.git
-
-# Or with uv:
+# or
 uv tool install git+https://github.com/christiano-developer/aimandshoot.git
 
-# With Vertex AI support:
+# With extras (Vertex AI, or Gemini):
 pipx install "aimandshoot[vertex] @ git+https://github.com/christiano-developer/aimandshoot.git"
+pipx install "aimandshoot[gemini] @ git+https://github.com/christiano-developer/aimandshoot.git"
 ```
 
-To upgrade or remove:
+Coming with the first PyPI release: `pipx install aimandshoot`.
+
+To work on aimandshoot itself, see [Development](#development).
+
+## Quick start
 
 ```bash
-pipx upgrade aimandshoot
-pipx uninstall aimandshoot
+cd your-project
+aimandshoot            # detects the directory's state and walks you through setup
 ```
 
-> Installing with plain `pip` into a virtualenv also works (see [Development](#development)),
-> but pipx is the recommended path for end users.
+The wizard asks for a provider and key (written to `./.env.aas`, which it adds to `.gitignore`),
+which models to use, a budget and an approval mode, then your goal. It opens a session card if
+the project already has a plan, scans the code first if it has code but no plan, and starts a new
+plan in an empty directory.
 
-### Configure
-
-Configuration is **per project**: credentials live in a `.env.aas` file in the
-project root (auto-added to that project's `.gitignore`), and model choices in
-`config.yaml` next to it.
+The same steps as separate commands:
 
 ```bash
-# Interactive setup — run inside your project; asks provider, API key, and
-# which models to use, then writes ./.env.aas + ./config.yaml
-aimandshoot configure
-```
-
-Running bare `aimandshoot` in a project with no credentials triggers the same
-setup inline. Or manually create a `.env.aas` file
-(see [`.env.aas.example`](.env.aas.example)):
-
-```env
-# Anthropic direct
-PROVIDER=anthropic
-ANTHROPIC_API_KEY=sk-ant-...
-
-# Google Vertex AI
-PROVIDER=vertex
-VERTEX_PROJECT_ID=your-gcp-project-id
-VERTEX_REGION=us-east5
-
-# Google Gemini direct (requires the [gemini] extra)
-PROVIDER=google
-GEMINI_API_KEY=...
-
-# Mock mode (for development/testing)
-PROVIDER=mock
-MOCK_MODE=realistic
-```
-
-### Usage
-
-```bash
-# Interactive wizard (recommended for first use)
-aimandshoot
-
-# Initialise a new project
+aimandshoot configure                                   # provider, key, models
 aimandshoot init --goal "Build a FastAPI todo app with SQLite"
-
-# Initialise with a specific tech stack
-aimandshoot init --goal "Build a REST API" --stack "Python/FastAPI/pytest"
-
-# Start the agent (launches full-screen TUI)
-aimandshoot start
-
-# Start with auto-approval (approve if tests pass)
-aimandshoot start --auto
-
-# Start in sandbox mode (no file writes)
-aimandshoot start --sandbox
-
-# Check session status
-aimandshoot status
-
-# Roll back the last turn
-aimandshoot rollback
-
-# Roll back to a specific turn
-aimandshoot rollback --to 3
-
-# View completed turns
-aimandshoot history
-
-# View cost breakdown
-aimandshoot cost
-
-# Query audit log
-aimandshoot audit
-aimandshoot audit --turn 5 --event token_usage --limit 10
-
-# Pause / resume
-aimandshoot pause
-aimandshoot resume
-
-# Force an architect replan
-aimandshoot replan
+aimandshoot start                                       # full-screen UI; approve with `a`
 ```
 
-## TUI Controls
+## Try it without an API key
 
-The TUI is a two-pane workspace: a scrollable session transcript with an
-always-active prompt box on the left, session state and config on the right.
-Type plain text + Enter in the prompt box to save a steering note for the next
-turn; PgUp/PgDn or the mouse wheel scroll the transcript.
+`dev/simulated_api.py` (in the source tree, not the installed package) runs the real CLI with a
+simulated model API standing in for Anthropic. It answers the architect's planning call with a
+two-phase plan and plays each builder turn as tool calls, so you can watch a whole session with
+no key, no network and no spend. The scenario builds a small temperature-conversion module in
+four turns, and its third turn gets the Kelvin offset wrong on purpose so you can see the tests
+fail and reject it.
 
-Single keys act when the prompt box is **empty** and a decision is pending:
+```bash
+git clone https://github.com/christiano-developer/aimandshoot.git
+cd aimandshoot
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .                       # or install a built wheel
+SIM="$PWD/dev/simulated_api.py"
+
+mkdir /tmp/aas-demo && cd /tmp/aas-demo
+echo 'test_command: "python -m unittest discover -s tests -t ."' > config.yaml
+
+python "$SIM" init --goal "Build a temperature conversion module"   # answer y
+python "$SIM" start --auto  # turns 1-2 approve themselves; turn 3 fails its tests:
+                            # press r, type a reason, Enter. The retry passes and
+                            # turn 4 finishes the plan. q quits.
+python "$SIM" status        # 4/4 tasks, phase by phase
+python "$SIM" history       # one record per turn
+python "$SIM" cost          # per-call token and cost breakdown
+python -m unittest discover -s tests -t .   # the code it wrote passes 6 tests
+```
+
+Drop `--auto` to approve every turn yourself. Costs shown during the demo are computed from
+made-up token counts at real prices; nothing is charged. The `config.yaml` line is there because
+the bundled default test command is pytest, which a fresh environment may not have.
+
+`PROVIDER=mock` also works without a key, but that scripted mock only covers builder turns: it
+gives `init` no plan, so it is mainly useful inside the test suite.
+
+## Providers
+
+| `PROVIDER` | Auth | Notes |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | Defaults: `claude-opus-4-6` architect, `claude-sonnet-4-6` builder. Prompt caching on. |
+| `vertex` | Google ADC (`gcloud auth application-default login`) | Claude on Vertex AI. Needs `VERTEX_PROJECT_ID`, `VERTEX_REGION` and the `[vertex]` extra. |
+| `google` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | Defaults: `gemini-3.1-pro-preview` architect, `gemini-3.5-flash` builder. Needs the `[gemini]` extra. |
+| `vertex-gemini` | Google ADC | Gemini on Vertex AI. Needs the `[gemini]` extra. |
+| `mock` | none | Scripted builder turns for tests (`MOCK_MODE=realistic` or `dumb`). |
+
+Credentials are read from, in order: real environment variables, `<project>/.env.aas`,
+`<project>/.env` (legacy), then `~/.config/aimandshoot/.env` (legacy). See
+[`.env.aas.example`](https://github.com/christiano-developer/aimandshoot/blob/main/.env.aas.example).
+
+## Commands
+
+```bash
+aimandshoot                          # interactive wizard
+aimandshoot configure                # provider, key and models for this project
+aimandshoot init --goal "..." [--stack "Python/FastAPI/pytest"] [--sandbox]
+aimandshoot start [--auto] [--sandbox]
+aimandshoot resume [--auto] [--sandbox]
+aimandshoot pause
+aimandshoot replan                   # ask the architect to replan
+aimandshoot status                   # turn, cost, plan progress
+aimandshoot history                  # completed turns
+aimandshoot cost                     # cost by model and by call
+aimandshoot audit [--turn N] [--event TYPE] [--file PATH] [--limit N]
+aimandshoot rollback [--to N]        # undo the last turn, or back to turn N
+```
+
+`--project/-p DIR` runs any command against another directory. `--sandbox` is dry-run mode: file
+writes and shell commands are reported, not performed.
+
+## The terminal UI
+
+The screen is three horizontal bands: status and settings at the top, the transcript, then the
+plan. While a turn waits for you:
 
 | Key | Action |
-|-----|--------|
-| `a` | Approve the current turn |
-| `r` | Reject — the box switches to rejection-note mode |
-| `d` | View this turn's file diffs (pager) |
-| `t` | View test output (pager) |
-| `e` | Open changed files in `$EDITOR` (TUI suspends) |
-| `p` | Pause the session |
-| `o` | Force an architect replan (with confirmation) |
-| `?` | Help overlay (available any time) |
+|---|---|
+| `a` | Approve |
+| `A` | Approve and attach a note that steers the next turn |
+| `r` | Reject (a reason is required; it is sent to the builder) |
+| `d` / `t` | View this turn's diffs / test output |
+| `e` | Open the changed files in `$EDITOR` |
+| `p` | Pause |
+| `o` | Ask the architect to replan (a reason is required) |
+| `c` | Settings screen: every value the session reads, applied from the next turn |
+| `P` | Show or hide the plan band |
+| `/` | Open the prompt box for a command or a one-turn steering note |
+| `?` | Help |
 
-### Slash Commands (in the prompt box)
+Slash commands:
 
-| Command | Description |
-|---------|-------------|
-| `/do <task>` | Inject a specific task for the next turn |
+| Command | What it does |
+|---|---|
+| `/do <task>` | Queue a task for the next turn (also continues a finished run) |
+| `/constraint <rule>` | Add a standing rule for every turn; bare `/constraint` lists them |
 | `/plan <note>` | Send a planning note to the architect |
 | `/skip` | Skip the current task |
-| `/rollback` | Rollback the last turn (with confirmation) |
-| `/pause` | Pause the session |
-| `/help` | Show available commands |
+| `/rollback` | Roll back the last turn |
+| `/pause` | Pause |
+| `/settings` | Open the settings screen |
+| `/model architect\|builder <id>` | Switch a model |
+| `/effort low\|medium\|high` | Output budget; `high` adds extended thinking |
+| `/auto on\|off` | Auto-approve turns whose tests pass |
+| `/context <0-5>` | How many recent turn records go with each prompt |
+| `/help` | List commands |
+
+Drag to select transcript text and press ctrl+c to copy it.
 
 ## Configuration
 
-### `config.yaml`
+Settings come from `config.yaml` in the project (written by the wizard and the settings screen),
+falling back to the [bundled defaults](https://github.com/christiano-developer/aimandshoot/blob/main/src/aimandshoot/config.yaml). Command-line flags override
+both. The main keys:
 
 ```yaml
-# Models
-architect_model: claude-opus-4-6
+architect_model: claude-opus-4-6     # swapped for Gemini defaults when PROVIDER=google
 builder_model: claude-sonnet-4-6
-
-# Budget (USD)
-budget_limit: 10.00
+budget_limit: 10.00                  # USD, hard stop
 alert_threshold: 7.00
-
-# Approval
-approval_mode: manual     # manual | auto
-opus_always_manual: true  # architect plan updates always require manual approval
-
-# Effort — low | medium | high (high adds extended thinking).
-# Context depth — recent completed-turn records sent with each prompt.
-# Both are live-tunable from the TUI (/effort, /context).
-effort: medium
+approval_mode: manual                # manual | auto
+effort: medium                       # low | medium | high
 context_depth: 1
-
-# Token limits — uncomment to override the effort preset's output cap
-# max_output_tokens: 4096
-
-# Test runner
 test_command: "python -m pytest tests/ -x -q"
-test_required: false      # false = warn but don't block on test failure
-
-# File safety
-whitelist: []             # empty = allow all paths (add dirs to restrict)
-max_file_bytes: 1000000   # 1MB — writes above this require confirmation
-max_retries: 3            # escalate to the architect after this many failures
-
-# Dashboard
-dashboard_enabled: true
+test_required: false                 # true = a failing test retries the turn without asking
+max_retries: 3                       # then the architect replans
+whitelist: []                        # empty = writes allowed anywhere in the project
+max_file_bytes: 1000000
+# bash_allow: [...]                  # shell allowlist; [] = no shell at all
+bash_sandbox: auto                   # auto | require | off  (kernel confinement)
+bash_network: false
 ```
 
-### File Safety
+## Safety
 
-aimandshoot has built-in guards to prevent dangerous file operations:
-
-- **NEVER_WRITE patterns**: `.env`, `.pem`, `.key`, `.p12`, `.pfx`, `.secret`, `id_rsa`, etc. are unconditionally blocked from writes.
-- **Blacklist**: `plans/` and `.aimandshoot/` directories are read-only for the agent.
-- **Whitelist**: Optionally restrict which directories the agent can write to.
-- **Protected paths**: Directories you mark as protected during init are never read or written.
-- **Size limit**: Files over 1MB require explicit confirmation.
-- **Snapshots**: Every file is backed up before modification for rollback.
-
-## Architecture
-
-```
-User ─── CLI/Wizard ─── Orchestrator ─┬── Router ──── Anthropic / Vertex / Mock
-                                       ├── Assembler ── Plan Store (filesystem)
-                                       ├── Parser ───── XML response extraction
-                                       ├── Tools ────── write_file, str_replace, read_file, run_bash, list_files
-                                       ├── Approvals ── TUI / terminal approval gate
-                                       ├── Audit ────── Cost tracking, budget enforcement
-                                       ├── Snapshots ── Per-turn file rollback
-                                       ├── Tests ────── Auto-test after file writes
-                                       └── Dashboard ── Textual TUI status panels
-```
-
-### How It Works
-
-1. **Init**: the architect decomposes your goal into a master plan with phased subplans.
-2. **Turn loop**: Each turn, the assembler builds a prompt from the current plan state (kept under 6K tokens). Sonnet executes the current task and returns structured XML with file operations and plan updates.
-3. **Apply**: File writes and edits are extracted from the response and applied via the tools system (with snapshots for rollback).
-4. **Test**: If files were written, the test suite runs automatically.
-5. **Approve**: You review the diff, test results, and decide: approve, reject, pause, or replan.
-6. **Advance**: On approval, the plan updates are applied and the next task begins.
-7. **Escalate**: If Sonnet fails repeatedly (default 3 retries), Opus is called to replan.
-
-### Runtime State
-
-All state is stored on the filesystem under the project root:
-
-```
-plans/                    # Plan files (Opus writes)
-├── master_plan.md        # Top-level goal, phases, constraints
-├── current_task.md       # Active task definition
-├── completed.md          # Append-only log of completed turns
-├── human_note.md         # Human steering note
-└── subplans/phase*.md    # Per-phase task lists
-
-outcomes/                 # Turn outcomes and snapshots
-├── turn_NNNN.md          # Per-turn outcome records
-└── snapshots/turn_NNNN/  # Pre-edit file backups
-
-.aimandshoot/             # Session metadata
-├── session.json          # Turn counter, costs, retry state
-└── audit.jsonl           # Append-only event log
-```
+- Writes go through a whitelist and size check. `.env*`, `*.pem`, `*.key`, `id_rsa` and similar
+  are never written or read, and nothing outside the project root is touched.
+- `plans/`, `.aimandshoot/` and the agent's own logs are read-only to the model.
+- `run_bash` is deny-by-default: every segment of a command (split on `;`, `&&`, `||`, `|`) must
+  match `bash_allow`, and command substitution and backgrounding are refused. Path arguments get
+  the same checks as the file tools.
+- On macOS every allowed command also runs under seatbelt: no network, no writes outside the
+  project or into the plan store, no reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, keychains or secret
+  files. Linux has no confinement backend yet; `bash_sandbox: require` refuses to run there.
+- Approval gates the turn, not each tool call inside it. The allowlist and confinement are what
+  bound a turn while it runs.
 
 ## Development
 
 ```bash
-# Clone and install in dev mode (editable, inside a venv — not pipx)
 git clone https://github.com/christiano-developer/aimandshoot.git
 cd aimandshoot
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev]"            # the src/ layout needs an install to import
 
-# Run with mock provider (no API key needed)
-PROVIDER=mock MOCK_MODE=realistic aimandshoot
-
-# Run tests (when available)
-python -m pytest tests/ -x -q
+python -m pytest tests/ -q         # ~490 tests, no network or keys needed
+python -m pytest tests/test_simulated_session.py -q   # the demo session, headless
 ```
 
-### Dependencies
+Tests that call the real Anthropic API are skipped unless `ANTHROPIC_API_KEY` is set, and the
+confinement tests are skipped where there is no backend (Linux).
 
-| Package | Purpose |
-|---------|---------|
-| `anthropic>=0.40.0` | Claude API client |
-| `rich>=13.0` | Terminal formatting |
-| `pyyaml>=6.0` | Config file parsing |
-| `python-dotenv>=1.0` | Environment variable loading |
-| `textual>=0.60.0` | Full-screen TUI framework |
-| `google-auth>=2.0` | Google Cloud auth (should be optional) |
-| `questionary>=2.0` | Interactive prompts for CLI wizard |
+Build and check the distributions the way CI does:
 
-## Known Limitations
+```bash
+pip install build twine
+python -m build                    # dist/aimandshoot-0.1.0.tar.gz and .whl
+twine check --strict dist/*
+```
 
-- **No Windows support** — Terminal key reading uses `termios` (Unix-only).
-- **No structured logging** — Uses `print()` for all output. Production deployments should add proper logging.
-- **Session file safety** — `session.json` reads/writes are not atomic or locked. Avoid running multiple instances on the same project.
-- **Parallel workers not integrated** — `workers.py` infrastructure exists but is not wired into the orchestrator.
-- **No unit tests** — The project needs its own test suite for CI/production readiness.
+Runtime logs go to `~/.config/aimandshoot/logs/aimandshoot.log`. See
+[CONTRIBUTING.md](https://github.com/christiano-developer/aimandshoot/blob/main/CONTRIBUTING.md) and [CLAUDE.md](https://github.com/christiano-developer/aimandshoot/blob/main/CLAUDE.md) for the architecture and the
+invariants that must not regress.
+
+## Project layout
+
+```
+src/aimandshoot/
+├── cli.py              # commands and the setup wizard
+├── config.yaml         # bundled defaults
+├── engine/             # orchestrator (the turn loop), test runner, dry-run
+├── providers/          # router (Anthropic, Vertex, Gemini, mock), scripted mock
+├── prompts/            # prompt assembly and response parsing
+├── state/              # plan store, snapshots and rollback, audit and cost
+├── tools/              # file tools, shell policy, macOS confinement
+└── ui/                 # Textual UI, dashboard adapter, approval gate
+tests/                  # the test suite
+dev/simulated_api.py    # simulated model API for demos
+docs/roadmap.md
+```
+
+Inside the project it works on, aimandshoot keeps its state in `plans/` (master plan, current task,
+phase task lists, constraints), `outcomes/` (one record per turn and the rollback snapshots) and
+`.aimandshoot/` (`session.json` and `audit.jsonl`), and writes `AGENTS.md` and `AI_LOG.md` as
+human-readable logs.
+
+## Known limitations
+
+- No Windows support (the plain-terminal key reader uses `termios`).
+- Shell confinement exists only on macOS. On Linux, commands are bounded by the allowlist alone.
+- Prompt caching is Anthropic-only; Gemini relies on its implicit cache.
+- `.gitignore` matching uses `fnmatch`, so negation and nested `.gitignore` files are not
+  understood.
+- `engine/workers.py` (parallel builders) exists but is not wired in.
 
 ## License
 
-MIT
+[MIT](https://github.com/christiano-developer/aimandshoot/blob/main/LICENSE)
