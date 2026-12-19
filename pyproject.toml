@@ -54,6 +54,9 @@ dev = [
     "pytest>=8.0",
     "pytest-mock>=3.0",
     "ruff>=0.4",
+    # The Gemini wire tests drive the real google-genai client against a
+    # fake API (tests/test_provider_caching.py); without it they skip.
+    "google-genai>=1.0",
 ]
 
 [project.urls]

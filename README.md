@@ -2,7 +2,7 @@
 
 **Structured episodic AI coding agent — an architect model plans, a builder model executes.**
 
-aimandshoot breaks large coding tasks into phased plans and executes them one turn at a time. The architect model decomposes your goal into a master plan with phases and tasks. The builder model executes each task, writing code, running tests, and reporting results. Defaults: Claude Opus/Sonnet on Anthropic, Gemini 3.1 Pro Preview/3.5 Flash on Google. You review every change before it's committed.
+aimandshoot breaks large coding tasks into phased plans and executes them one turn at a time. The architect model decomposes your goal into a master plan with phases and tasks. The builder model executes each task, writing code, running tests, and reporting results. Defaults: Claude Opus 4.6/Sonnet 5.5 on Anthropic and Vertex, Gemini 4 Carbon/4 Hydrogen on Google. You review every change before it's committed.
 
 Per-turn prompt distillation keeps every prompt under 6K tokens regardless of project size. All state lives on the filesystem — sessions can be paused, resumed, and rolled back across process restarts.
 
@@ -14,7 +14,7 @@ Per-turn prompt distillation keeps every prompt under 6K tokens regardless of pr
 - **Auto-pilot mode** — Skip manual approval when tests pass (`--auto`).
 - **File rollback** — Every file is snapshotted before edits. Roll back one turn or to any previous turn.
 - **Budget enforcement** — Set a USD spend limit per session. Alerts at configurable thresholds, hard stop at the limit.
-- **Prompt caching** — Three-block cache split (stable / per-phase / per-turn) reduces token costs on Anthropic.
+- **Prompt caching** — Three-block cache split (stable / per-phase / per-turn) reduces token costs on Anthropic, Claude on Vertex AI and Gemini.
 - **Sandbox mode** — Dry-run all file operations and bash commands without touching disk.
 - **Retry logic** — Failed tasks retry up to N times with failure context, then auto-escalate to the architect.
 - **Existing project support** — Scan an existing codebase and plan additions/changes on top of it.
@@ -171,7 +171,7 @@ Single keys act when the prompt box is **empty** and a decision is pending:
 ```yaml
 # Models
 architect_model: claude-opus-4-6
-builder_model: claude-sonnet-4-6
+builder_model: claude-sonnet-5-5
 
 # Budget (USD)
 budget_limit: 10.00

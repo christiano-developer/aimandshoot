@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Prompt caching on Claude via Vertex AI.** `PROVIDER=vertex` now sends the same
+  `cache_control` breakpoints as the Anthropic API (it used to drop them). Builder tool loops
+  on both also set top-level automatic caching, so each tool-call request reads the history
+  the previous one wrote. Breakpoints are placed on the cumulative prefix against each
+  model's minimum (512 tokens on Sonnet 5.5, 1024 on Sonnet 4.6, 4096 on Opus 4.6). The
+  obsolete `prompt-caching-2024-07-31` beta header is gone.
+- **Gemini explicit context caching for Gemini 3.x builder turns.** The system instruction,
+  tool declarations and stable blocks go into one short-lived cache (600s TTL) that every
+  tool-loop request reads; an expired or rejected cache falls back to the inline prefix.
+  Gemini 4 supports only implicit caching, which keeps working off the stable-first prefix.
+
+### Changed
+- **Default models.** Builder on Anthropic/Vertex: `claude-sonnet-5-5` (was
+  `claude-sonnet-4-6`). Gemini pair: `gemini-4-carbon` architect / `gemini-4-hydrogen`
+  builder (was `gemini-3.1-pro-preview` / `gemini-3.5-flash`; Google now serves 3.5 Flash
+  requests with 3.6 Flash). The previous IDs stay valid. Under a Gemini provider, any Claude
+  ID in a config is swapped for the Gemini pair.
+- **Thinking on the new models.** Sonnet 5.5 rejects `budget_tokens`; the effort preset is
+  sent as `output_config.effort` (`high` with the "high" preset, else `low`). Gemini 4 gets
+  `thinking_level` and no sampling parameters. Opus/Sonnet 4.6 use adaptive thinking.
+- Gemini function responses now carry the call's `id`.
+
+### Fixed
+- Opus 4.6 was priced at $15/$75 per million tokens; its list price is $5/$25.
+
 ### Security
 - **Builder shell commands are now confined on Linux too, with bubblewrap.** The same policy as
   macOS: no network (own network namespace, and `/run` hidden so socket paths like

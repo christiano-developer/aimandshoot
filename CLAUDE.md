@@ -231,7 +231,10 @@ invalid submission (`_architect_submission`).
   the next edit. Every elision leaves a pointer saying what was there and how to get it back.
   Across turns, findings go in the builder's notes (`engine/context_store.py`), not in a
   longer prompt.
-- **Prompt caching**: 3-block split (stable / per-phase / per-turn) for the Anthropic cache API.
+- **Prompt caching**: 3-block split (stable / per-phase / per-turn). Claude (`anthropic` and `vertex`):
+  `cache_control` breakpoints on the stable blocks, plus automatic caching inside the builder tool loop.
+  Gemini: stable-first prefix for implicit caching; Gemini 3.x builder turns also use an explicit
+  context cache (Gemini 4 has implicit caching only).
 - **Native tool-use editing**: the builder reads and edits files via provider-native tool calls
   (`tools/schemas.py` declarations, `ModelConversation` loop) — it fetches exactly the context it
   needs, and rejected operations feed back as errors it can fix in the same turn. Never reintroduce
@@ -246,7 +249,7 @@ invalid submission (`_architect_submission`).
 - **str_replace exact-once**: the target string must appear exactly once, preventing ambiguous edits.
 - **Retry → Opus escalation**: after `max_retries` failures, auto-escalate to Opus for replanning.
 - **Model roles** (`config.yaml: architect_model` / `builder_model`): the architect plans, the builder
-  executes. Defaults are provider-aware (Anthropic → Opus/Sonnet; Gemini → 3.1 Pro Preview/3.5 Flash);
+  executes. Defaults are provider-aware (Anthropic/Vertex → Opus 4.6/Sonnet 5.5; Gemini → 4 Carbon/4 Hydrogen);
   set both to the same model for single-model operation.
 
 ## Configuration Hierarchy (later overrides earlier)
@@ -264,7 +267,7 @@ invalid submission (`_architect_submission`).
 |---|---|---|
 | `anthropic` | `ANTHROPIC_API_KEY` | Direct Anthropic API |
 | `vertex` | Google ADC (`gcloud auth application-default login`) | `VERTEX_PROJECT_ID`, `VERTEX_REGION` |
-| `google` / `vertex-gemini` | `GEMINI_API_KEY` (preferred) or `GOOGLE_API_KEY`; ADC for vertex-gemini | Gemini via `[gemini]` extra; defaults: 3.1 Pro Preview architect / 3.5 Flash builder |
+| `google` / `vertex-gemini` | `GEMINI_API_KEY` (preferred) or `GOOGLE_API_KEY`; ADC for vertex-gemini | Gemini via `[gemini]` extra; defaults: Gemini 4 Carbon architect / Gemini 4 Hydrogen builder |
 | `mock` | None | `MOCK_MODE=realistic\|dumb`, `MOCK_PROJECT_ROOT` |
 
 ## Safety Invariants (do not regress these)
@@ -427,4 +430,4 @@ tasks lives at the bottom of **`AI_LOG.md`**. Current standing limitations:
 - `engine/workers.py` is infrastructure only — never imported by the orchestrator.
 - `_is_gitignored()` uses `fnmatch`, not `pathspec` — no negation / directory-only / nested-gitignore support.
 - Windows unsupported (`termios` in the plain-terminal key reader).
-- Vertex/Gemini prompt caching not enabled (`_build_content()` skips cache blocks for non-Anthropic).
+- Gemini explicit-cache storage (Gemini 3.x only) is billed hourly by Google and not counted in session cost.
