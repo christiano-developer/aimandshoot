@@ -429,6 +429,28 @@ class TestBashChainingEvasions:
         result = run_bash('open -a "Google Chrome" index.html &', tool_config)
         assert result.blocked
 
+    @pytest.mark.parametrize(
+        "command",
+        ["echo a & echo b", "echo a &> out.txt", "echo a&"],
+    )
+    def test_every_lone_ampersand_backgrounds(self, command, tool_config):
+        # Under /bin/sh (dash), `cmd &> f` is `cmd &` followed by `> f`.
+        assert run_bash(command, tool_config).blocked
+
+    @pytest.mark.parametrize(
+        "command",
+        ["echo a && echo b", "echo a 2>&1", "echo a&&echo b"],
+    )
+    def test_and_chains_and_fd_redirects_are_not_backgrounding(
+        self, command, tool_config
+    ):
+        """The first pattern matched the second `&` of every `&&` and the `&`
+        of every `2>&1`, refusing `pytest 2>&1` as if it backgrounded."""
+        tool_config.bash_allow = ["echo"]
+        result = run_bash(command, tool_config)
+        assert not result.blocked, result.error
+        assert result.ok
+
     def test_find_exec_is_refused(self, tool_config: ToolConfig):
         # `find` is allowlisted; `-exec` turns it into a way to run anything.
         assert run_bash("find . -name '*.js' -exec rm {} ;", tool_config).blocked

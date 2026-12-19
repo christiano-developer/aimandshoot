@@ -19,6 +19,7 @@ import pytest
 
 from aimandshoot.tools.base import DEFAULT_BLACKLIST, ToolConfig
 from aimandshoot.tools.confinement import (
+    BUBBLEWRAP,
     NONE,
     SEATBELT,
     build_profile,
@@ -61,7 +62,7 @@ def confined_config(tmp_path: Path) -> ToolConfig:
 class TestBackendDetection:
     def test_backend_is_named_and_explained(self):
         c = detect_backend()
-        assert c.backend in (SEATBELT, NONE)
+        assert c.backend in (SEATBELT, BUBBLEWRAP, NONE)
         # An unavailable backend must say why — "unconfined" with no reason
         # gives an operator nothing to act on.
         assert c.active or c.reason
@@ -109,7 +110,7 @@ class TestProfileShape:
         terminate a rule early and open the profile up."""
         argv = wrap_command("ls", tmp_path, BACKEND) or []
         assert "(param" in build_profile(tmp_path)
-        if argv:
+        if argv and BACKEND.backend == SEATBELT:
             assert "-D" in argv
 
 

@@ -149,6 +149,7 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `tools/str_replace.py` | Surgical single-occurrence string replacement | `str_replace()` |
 | `tools/read_file.py` | Read file contents (root-checked) | `read_file()` |
 | `tools/run_bash.py` | Execute shell commands with timeout + dangerous-command filter | `run_bash()` |
+| `tools/confinement.py` | Kernel confinement for shell commands (seatbelt / bubblewrap) | `detect_backend()`, `wrap_command()` |
 | `tools/list_files.py` | Directory tree listing | `list_files()` |
 | `log.py` | Rotating-file logging setup | `get_logger()`, `setup_logging()` |
 
@@ -264,7 +265,7 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   kept because neither subsumes the other. The allowlist cannot judge behaviour — `npm test` runs
   whatever `package.json` says, and `sh -c '…'` hides its work from segment analysis entirely. The
   kernel cannot judge intent — `rm -rf src/` uses no forbidden capability and would still destroy
-  the project. So `tools/confinement.py` wraps every command in macOS seatbelt: **no network, no
+  the project. So `tools/confinement.py` wraps every command in macOS seatbelt or Linux bubblewrap: **no network, no
   writes outside the project root, no writes into `plans/`/`.aimandshoot/`, no reads of `~/.ssh`,
   `~/.aws`, `~/.gnupg`, Keychains or any `.env*`/`*.pem`/`*.key`/`id_rsa*`**. `bash_sandbox` is
   `auto` (confine when possible) / `require` (fail closed without a backend) / `off`. Do not
@@ -283,6 +284,18 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
     what makes the read gap tolerable** — a secret that cannot be sent anywhere is a far smaller
     problem. Loosening `bash_network` weakens this materially. The one write exception is the OS
     temp dirs, which pytest and npm need.
+  - **Linux uses bubblewrap for the same policy** (`--ro-bind / /`, the root bound read-write
+    over it, `plans/`/`.aimandshoot/` re-bound read-only, `--unshare-all`, private tmpfs
+    `/tmp`). Mounts stack, so — like SBPL — **the hiding mounts must follow the root bind**.
+    Three more things are load-bearing there: `--cap-drop ALL` (a command started by root
+    otherwise reads straight through the mode-0000 mounts), hiding `/run` when network is denied
+    (a network namespace does not cover socket *paths* such as `/run/docker.sock`), and probing
+    with a real confined `true` rather than `which bwrap` (Ubuntu 24.04's AppArmor userns
+    restriction leaves bwrap installed and failing). Secret *files* are found by scanning the
+    project, top-level `$HOME` and `~/.config` — mounts cannot match a regex — and a missing
+    protected path is not mounted over, because that would create it on the host. Tests that
+    probe the kernel must run their command from a script file in the project: an inline
+    `sh -c 'cat ~/.ssh/id'` is refused by the allowlist's path guard first and proves nothing.
 - **Snapshots** are taken before every overwrite; rollback restores pre-edit files.
 - **session.json / audit.jsonl**: session RMW is under `threading.RLock`; appends use `fcntl.LOCK_EX`;
   `_write_json()` is atomic (`tmp → os.replace`). Don't introduce unlocked or non-atomic writes here.

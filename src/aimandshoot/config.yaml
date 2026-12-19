@@ -57,7 +57,8 @@ max_retries: 3 # escalate to Opus after this many failures
 #   - "pytest"
 #   - "git status"
 
-# Kernel confinement for those commands (macOS seatbelt; no Linux backend yet).
+# Kernel confinement for those commands (macOS seatbelt; Linux bubblewrap — install
+# the `bubblewrap` package, and on Ubuntu 24.04+ allow unprivileged user namespaces).
 # The allowlist bounds WHICH commands run; it cannot bound what they DO, since
 # `npm test` runs whatever package.json says. Confinement denies network and
 # writes outside the project at the syscall, so both layers are kept.
