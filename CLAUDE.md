@@ -140,7 +140,8 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `providers/router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries; tool-use conversations | `call_model()`, `ModelConversation` |
 | `providers/mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
 | `prompts/assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
-| `prompts/parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
+| `prompts/structured.py` | Plan contract: `submit_turn` / `submit_plan` / `submit_replan` schemas, validation, legacy-XML fallbacks | `parse_turn_submission()`, `parse_plan_submission()`, `parse_replan_submission()` |
+| `prompts/parser.py` | Fallback only: extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` from a text reply; shared dataclasses | `parse_response()` |
 | `ui/tui.py` | Full-screen Textual TUI (horizontal bands, settings screen, pagers) | `AimandshootApp`, `SettingsScreen`, `PagerScreen`, `Transcript` |
 | `ui/dashboard.py` | Adapter bridging orchestrator → TUI panels | `Dashboard.*` |
 | `ui/approvals.py` | Human-in-the-loop approval gate | `request_approval()` |
@@ -195,16 +196,20 @@ project-root/
    results — including rejection reasons — go back to the model, which self-corrects
    mid-turn. Iteration cap (`_MAX_TOOL_ITERATIONS`) + in-loop budget enforcement; a failed
    turn rolls back its unapproved writes.
-5. `parse_response()` extracts the final `<task_result>`, `<plan_diff>`, `<outcome_summary>`
-   (inline `<write_file>`/`<str_replace>` blocks in task_result still apply via
-   `_apply_file_changes()` as a legacy fallback)
+5. The builder finishes by calling `submit_turn`; `parse_turn_submission()` validates it against
+   its schema and builds the `ParsedResponse`. An invalid submission goes back as a tool error
+   (every problem listed) and the model corrects it within the turn's tool budget. A plain-text
+   reply instead falls back to `parse_response()` (legacy XML, audited as `legacy_xml`); inline
+   `<write_file>`/`<str_replace>` blocks are applied only on that fallback path
 6. `run_tests()` runs the target project's test suite if files were written
 7. `request_approval()` blocks on TUI decision (approve / reject / edit / pause / replan; `d`/`t` open diff and test-output pagers)
 8. `_finalise_turn()` writes plan updates, outcome (Files: from actually-applied ops, never
    model claims), resets retries, and appends the target-project dev logs (`AI_LOG.md` block
    per approved turn; `AGENTS.md` milestone when a phase completes)
 
-The architect (init / replan / escalation) stays single-shot `call_model()` — no tools.
+The architect (init / replan / escalation) has no file tools: it gets a `ModelConversation` whose
+only tool is its submission (`submit_plan` / `submit_replan`), with one correction round for an
+invalid submission (`_architect_submission`).
 
 ## Key Design Decisions
 
@@ -215,7 +220,13 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   (`tools/schemas.py` declarations, `ModelConversation` loop) — it fetches exactly the context it
   needs, and rejected operations feed back as errors it can fix in the same turn. Never reintroduce
   blind edits: a model cannot `str_replace` content it hasn't read.
-- **XML response contract**: the final message must produce exactly 3 XML sections — `parser.py` enforces this.
+- **Structured plan contract** (`prompts/structured.py`): plan reports are submission tools with
+  schemas, offered (never forced — forced `tool_choice` breaks Anthropic extended thinking) and
+  validated by the engine. Schemas use only keywords both providers accept (no
+  `additionalProperties`); bounds live in `validate()`. Builder progress is task texts + an
+  optional phase number; the engine synthesises the canonical subplan update, and the existing
+  merge still refuses any task not on disk. The XML parser is a fallback, audited as
+  `structured_output` so its removal can be judged from `audit.jsonl`.
 - **str_replace exact-once**: the target string must appear exactly once, preventing ambiguous edits.
 - **Retry → Opus escalation**: after `max_retries` failures, auto-escalate to Opus for replanning.
 - **Model roles** (`config.yaml: architect_model` / `builder_model`): the architect plans, the builder
@@ -374,7 +385,8 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
 - **Adding a CLI command**: add a handler in `cli.py`, register it in `build_parser()` subparsers and the
   `dispatch` dict in `main()`.
 - **Changing prompt structure**: edit `prompts/assembler.py` section budgets + `_render_sections()` order;
-  update `prompts/parser.py` if you add XML tags.
+  change `prompts/structured.py` (schema + `_RESPONSE_CONTRACT` in the assembler) if you add a
+  field to what models report.
 - **Adding a provider/model**: extend `providers/router.py` (`VALID_MODELS`, client builder, `call_model`
   routing) and the wizard in `cli.py`.
 

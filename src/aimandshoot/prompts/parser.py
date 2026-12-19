@@ -1,6 +1,11 @@
 """
 parser.py — Extracts structured XML sections from model responses.
 
+Since roadmap Phase 2 this is the *fallback* path. Models now finish by
+calling a submission tool whose input is validated against a schema
+(`structured.py`); this regex parser only runs when a model answers in plain
+text instead. The dataclasses below are shared by both paths.
+
 Every model response must contain exactly three XML sections:
 
     <task_result>       the work product of this turn           </task_result>
@@ -66,14 +71,19 @@ class PlanDiff:
     subplan_update:       text of <subplan_update> if present
     master_plan_changed:  True if <master_plan_changed> is 'true'
     master_plan_update:   text of <master_plan_update> if present
-    next_task_name:       text of <next_task> if present
-    raw:                  full text inside <plan_diff>
+    next_task:            text of <next_task> if present
+    completed_tasks:      (structured path) task texts reported done
+    phase:                (structured path) phase those tasks belong to
+    raw:                  full text inside <plan_diff>, or a readable
+                          rendering of a structured submission
     """
     raw: str
     subplan_update: Optional[str] = None
     master_plan_changed: bool = False
     master_plan_update: Optional[str] = None
     next_task: Optional[str] = None
+    completed_tasks: list[str] = field(default_factory=list)
+    phase: Optional[int] = None
 
 
 @dataclass
@@ -109,6 +119,7 @@ class ParsedResponse:
     master_plan_changed: bool    # True if plan_diff.master_plan_changed is True
     prose_stripped: bool         # True if prose outside XML tags was found and stripped
     raw_response: str            # the original model response, unmodified
+    structured: bool = False     # True if built from a validated tool submission
 
 
 # ---------------------------------------------------------------------------
