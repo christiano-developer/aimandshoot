@@ -26,3 +26,48 @@ jobs:
 
       - name: Run tests
         run: python -m pytest tests/ -q
+
+  package:
+    # Builds the distributions PyPI would receive and proves the wheel works
+    # on its own: installed into a clean venv (no editable install, no
+    # source tree on the path), it must start, plan and run a full session
+    # against the simulated model API. Nothing is uploaded.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+
+      - name: Check distributions
+        run: twine check --strict dist/*
+
+      - name: Install the wheel into a clean venv
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          /tmp/wheel-venv/bin/aimandshoot --help
+
+      - name: Simulated session through the installed CLI
+        run: |
+          mkdir /tmp/aas-demo && cd /tmp/aas-demo
+          echo 'test_command: "python -m unittest discover -s tests -t ."' > config.yaml
+          echo y | /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/dev/simulated_api.py" \
+            init --goal "Build a temperature conversion module"
+          /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/dev/simulated_api.py" status
+
+      - name: Simulated session test against the installed wheel
+        run: |
+          /tmp/wheel-venv/bin/pip install pytest
+          /tmp/wheel-venv/bin/python -m pytest tests/test_simulated_session.py -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/

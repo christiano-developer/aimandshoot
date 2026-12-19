@@ -1,0 +1,7 @@
+# Extra files for the source distribution. The wheel only carries the
+# package (src/aimandshoot plus config.yaml via package-data).
+include CHANGELOG.md CONTRIBUTING.md .env.aas.example
+recursive-include docs *.md
+recursive-include tests *.py
+recursive-include dev *.py
+global-exclude __pycache__ *.py[cod]
