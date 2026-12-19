@@ -100,6 +100,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a widget toolkit's furniture rather than a terminal tool.
 
 ### Fixed
+- **The settings screen no longer corrupts `config.yaml`.** Text and list values were wrapped
+  in bare double quotes, so a test command such as `pytest -k "not slow"` or a Windows-style
+  path wrote a file `load_config` could not parse and the next launch crashed. Values are now
+  written as JSON scalars, which YAML reads back exactly. Replacing a key that held a block
+  list no longer orphans its `- item` lines. A save that fails is shown on the screen instead
+  of swallowed, `/effort`, `/auto` and `/context` now persist like the screen does, a zero
+  budget is refused, and an alert at or above the budget is flagged.
+- **`/pause` and `/rollback` typed during a running turn are no longer lost.** Both went through
+  the pending-decision path, which is overwritten the moment the turn reaches its gate. They
+  are now queued and answer that gate themselves, in manual and auto mode alike: `/pause` stops
+  the run with the turn unapproved, `/rollback` (after a y/n) discards the turn in progress.
+  Once the run has stopped, `/rollback` undoes the last *approved* turn, the same operation as
+  `aimandshoot rollback`. The menu bar shows what is queued.
+- **The plan band is a task queue (roadmap step 8).** It shows the current task with the two
+  before it (dim) and the two after it (plain), folds the rest of the phase and the other phases
+  into counts, and so keeps the task in flight in view on a long phase. A task marked `[>]` in
+  a subplan is now drawn as current.
+- Model text in turn summaries and task names in the plan band is escaped, so `list[int]` no
+  longer vanishes and a stray closing tag cannot raise a markup error. Architect updates are
+  labelled "ARCHITECT PLAN UPDATE", not "OPUS", since the architect may be a Gemini model.
+- `PROVIDER=mock` counts as a complete setup, so a mock project (including the README's
+  `PROVIDER=mock MOCK_MODE=realistic aimandshoot`) no longer asks for provider setup on every
+  launch.
 - **A task typed with `/do` while a turn is running is no longer destroyed.** `/do` wrote
   `plans/current_task.md` from the UI thread; the turn that was finishing then rewrote the
   same file — with the model's next task, the next open subplan task, or nothing at all when
