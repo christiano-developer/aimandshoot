@@ -15,6 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
+from rich.markup import escape
+
 
 # Severity tags a caller may lead with; anything else renders dim.
 _SEVERITY_RE = re.compile(r"\[(?:bold\s+)?(?:red|yellow|green)\]")
@@ -196,51 +198,124 @@ class Dashboard:
         if not s.phases:
             app.set_plan("  [dim]No plan loaded yet.[/dim]")
             return
-        total = sum(len(p.get("tasks", [])) for p in s.phases)
-        done = sum(
-            1
-            for p in s.phases
-            for t in p.get("tasks", [])
-            if t.get("status") == "complete"
+        app.set_plan(render_task_queue(s.phases, s.active_phase, s.active_task))
+
+
+# ---------------------------------------------------------------------------
+# Task queue (roadmap step 8)
+# ---------------------------------------------------------------------------
+
+# Tasks shown either side of the current one. The plan band has seven rows
+# inside its border: one summary line, one phase heading, and this window.
+QUEUE_SPAN = 2
+
+
+def _current_index(tasks: list, active_task) -> Optional[int]:
+    """Which task is in flight: the one the engine named, else one the plan
+    marks `[>]`, else the first that is not finished."""
+    if active_task:
+        for i, task in enumerate(tasks):
+            if task.get("name") == active_task:
+                return i
+    for i, task in enumerate(tasks):
+        if task.get("status") == "active":
+            return i
+    for i, task in enumerate(tasks):
+        if task.get("status") != "complete":
+            return i
+    return None
+
+
+def _queue_window(count: int, current: int, span: int = QUEUE_SPAN) -> range:
+    """The current task plus `span` either side, shifted to stay 2*span+1
+    wide when the current task sits near either end of the list."""
+    width = 2 * span + 1
+    if count <= width:
+        return range(count)
+    start = min(max(0, current - span), count - width)
+    return range(start, start + width)
+
+
+def render_task_queue(phases: list, active_phase=None, active_task=None) -> str:
+    """Render the plan band as a task queue that keeps the current task in view.
+
+    The band used to list the whole active phase, nine rows tall, and never
+    scrolled to the task in flight — on a long phase the one line that
+    mattered was below the fold. Now it shows the current task with the two
+    before it (dim, done) and the two after it (plain, next), and folds the
+    rest of the plan into counts.
+    """
+    if not phases:
+        return "  [dim]No plan loaded yet.[/dim]"
+
+    def counts(phase) -> tuple:
+        tasks = phase.get("tasks", [])
+        done = sum(1 for t in tasks if t.get("status") == "complete")
+        return done, len(tasks)
+
+    total = sum(len(p.get("tasks", [])) for p in phases)
+    done = sum(counts(p)[0] for p in phases)
+    pct = int(done / total * 100) if total else 0
+
+    # The phase on screen: the engine's active phase if it has open work,
+    # else the first phase that still has any.
+    focus = None
+    for phase in phases:
+        if phase.get("number") == active_phase:
+            focus = phase
+            break
+    if focus is None or (counts(focus)[1] and counts(focus)[0] == counts(focus)[1]):
+        focus = next(
+            (p for p in phases if counts(p)[0] < counts(p)[1]), focus
         )
-        pct = int(done / total * 100) if total else 0
-        lines = [f"  [bold]Overall: {done}/{total} ({pct}%)[/bold]\n"]
-        for phase in s.phases:
-            num = phase.get("number", "?")
-            title = phase.get("title", "")
-            # An untitled phase is just "Phase 3" — not "Phase 3: " with a
-            # colon left hanging.
-            heading = f"Phase {num}: {title}" if title else f"Phase {num}"
-            tasks = phase.get("tasks", [])
-            pdone = sum(1 for t in tasks if t.get("status") == "complete")
-            ptot = len(tasks)
-            ppct = int(pdone / ptot * 100) if ptot else 0
-            # Collapse fully completed, non-active phases to one line so the
-            # active phase stays visible without scrolling.
-            if ptot and pdone == ptot and num != s.active_phase:
-                lines.append(
-                    f"  [dim]{heading}  [green]✓[/green] ({pdone}/{ptot})[/dim]"
-                )
-                lines.append("")
-                continue
-            ph_style = "bold cyan" if num == s.active_phase else "bold white"
-            lines.append(
-                f"  [{ph_style}]{heading}  ({pdone}/{ptot}  {ppct}%)[/{ph_style}]"
-            )
-            for task in tasks:
-                name = task.get("name", "?")
-                tstatus = task.get("status", "pending")
-                is_active = name == s.active_task
-                if tstatus == "complete":
-                    icon, st = "✓", "green"
-                elif is_active:
-                    icon, st = "●", "bold yellow"
-                else:
-                    icon, st = "○", "dim"
-                suffix = "  [dim]← active[/dim]" if is_active else ""
-                lines.append(f"  [{st}]    {icon} {name}[/{st}]{suffix}")
-            lines.append("")
-        app.set_plan("\n".join(lines))
+
+    finished = [
+        p for p in phases if p is not focus and counts(p)[1] and counts(p)[0] == counts(p)[1]
+    ]
+    later = [p for p in phases if p is not focus and p not in finished]
+
+    summary = f"  [bold]Overall: {done}/{total} ({pct}%)[/bold]"
+    if finished:
+        nums = ", ".join(str(p.get("number", "?")) for p in finished)
+        summary += f"  [dim]·  [green]✓[/green] phase {nums}[/dim]"
+    if later:
+        nums = ", ".join(str(p.get("number", "?")) for p in later)
+        summary += f"  [dim]·  later: phase {nums}[/dim]"
+    lines = [summary]
+
+    if focus is None:
+        return "\n".join(lines)
+
+    num = focus.get("number", "?")
+    title = escape(str(focus.get("title", "")))
+    heading = f"Phase {num}: {title}" if title else f"Phase {num}"
+    pdone, ptot = counts(focus)
+    if ptot and pdone == ptot:
+        lines.append(f"  [dim]{heading}  [green]✓[/green] ({pdone}/{ptot})[/dim]")
+        return "\n".join(lines)
+
+    tasks = focus.get("tasks", [])
+    current = _current_index(tasks, active_task)
+    window = _queue_window(len(tasks), current if current is not None else 0)
+    elided = []
+    if window.start:
+        elided.append(f"{window.start} earlier")
+    if len(tasks) - window.stop:
+        elided.append(f"{len(tasks) - window.stop} later")
+    extra = f"  [dim]·  {', '.join(elided)}[/dim]" if elided else ""
+    ppct = int(pdone / ptot * 100) if ptot else 0
+    lines.append(f"  [bold cyan]{heading}  ({pdone}/{ptot}  {ppct}%)[/bold cyan]{extra}")
+
+    for i in window:
+        task = tasks[i]
+        name = escape(str(task.get("name", "?")))
+        if i == current:
+            lines.append(f"  [bold yellow]  ● {name}[/bold yellow]  [dim]← now[/dim]")
+        elif task.get("status") == "complete":
+            lines.append(f"  [dim]  ✓ {name}[/dim]")
+        else:
+            lines.append(f"    ○ {name}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

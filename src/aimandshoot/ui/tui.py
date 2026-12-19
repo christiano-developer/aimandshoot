@@ -50,6 +50,7 @@ widget holding the run's error messages — does not. `Transcript` below does.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import NamedTuple, Optional
@@ -111,10 +112,33 @@ MENU_COMMAND = (
 )
 
 CONFIRM_ROLLBACK = (
-    "  [bold red]⚠ Rollback last turn?[/bold red] undoes file changes and resets"
-    " the turn counter\n"
+    "  [bold red]⚠ Undo this turn?[/bold red] restores the files it changed"
+    " and drops it — nothing is approved\n"
     "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
 )
+
+CONFIRM_ROLLBACK_QUEUED = (
+    "  [bold red]⚠ Discard the turn in progress?[/bold red] it finishes, its"
+    " file changes are undone instead of offered for approval, and the run"
+    " moves on\n"
+    "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
+)
+
+CONFIRM_ROLLBACK_LAST = (
+    "  [bold red]⚠ Undo the last approved turn?[/bold red] restores its files"
+    " from the snapshot taken before it\n"
+    "  [bold green][y][/bold green] confirm  ·  [bold red][n][/bold red]/Esc cancel"
+)
+
+# What `y` confirms depends on where the run is: a pending decision can drop
+# its own turn, a running turn can only be told what to do when it arrives at
+# the gate, and only a stopped run can safely rewrite approved history — the
+# engine is not reading or writing the plan store then.
+_CONFIRM_MENUS = {
+    "rollback": CONFIRM_ROLLBACK,
+    "rollback_queued": CONFIRM_ROLLBACK_QUEUED,
+    "rollback_last": CONFIRM_ROLLBACK_LAST,
+}
 
 PROMPT_PLACEHOLDER = "/command · or plain text to steer the next turn"
 PROMPT_PLACEHOLDER_APPROVE = "note to steer the next turn"
@@ -438,6 +462,9 @@ def coerce_setting(setting: _Setting, raw: str):
             return None, f"{setting.label}: expected a number"
         if f < 0:
             return None, f"{setting.label}: must not be negative"
+        if setting.key == "budget_limit" and f == 0:
+            # A zero budget stops the run before its first model call.
+            return None, f"{setting.label}: must be greater than 0"
         return f, None
     if setting.kind == "commands":
         # Blank means "take the built-in allowlist" and `off` means "no shell
@@ -456,21 +483,78 @@ def coerce_setting(setting: _Setting, raw: str):
 
 
 def _yaml_value(setting: _Setting, value) -> str:
-    """Render a value as the scalar to write into config.yaml."""
+    """Render a value as the scalar to write into config.yaml.
+
+    Text and lists are written as JSON, which YAML reads as a double-quoted
+    scalar or a flow sequence. Wrapping them in bare double quotes instead
+    left `"` and `\\` unescaped, so a test command such as
+    `pytest -k "not slow"` wrote a file `load_config` could not parse, and the
+    next launch crashed before the UI came up.
+    """
     if setting.kind == "bool":
         return "true" if value else "false"
     if value is None:
         return "null"
     if setting.kind in ("commands", "paths"):
-        inner = ", ".join(f'"{v}"' for v in value)
-        return f"[{inner}]"
+        return json.dumps([str(v) for v in value], ensure_ascii=False)
     if setting.kind in ("int", "int_or_blank"):
-        return str(value)
+        return str(int(value))
     if setting.kind == "float":
         return f"{float(value):.2f}"
     if setting.kind == "choice" and setting.key == "context_depth":
-        return str(value)
-    return f'"{value}"'
+        return str(int(value))
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def persist_setting(cfg, setting: _Setting, value) -> Optional[str]:
+    """Write one setting through to the project's config.yaml.
+
+    Returns None on success, or a short reason when the write failed. The
+    caller reports it: the live session has already changed either way, but
+    a change that silently fails to persist comes back as the old value on
+    the next launch, which reads as the setting not having worked.
+    """
+    if not setting.persist:
+        return None
+    root = getattr(cfg, "root", None)
+    if root is None:
+        return "no project root to write config.yaml into"
+    try:
+        from ..cli import _persist_config
+
+        if setting.kind == "model":
+            _persist_config(
+                root,
+                architect_model=cfg.architect_model,
+                builder_model=cfg.builder_model,
+            )
+        else:
+            _persist_config(root, **{setting.key: _yaml_value(setting, value)})
+    except Exception as exc:  # noqa: BLE001 — reported to the user, not raised
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _setting(key: str) -> _Setting:
+    for setting in SETTINGS:
+        if setting.key == key:
+            return setting
+    raise KeyError(key)
+
+
+def budget_warning(cfg) -> Optional[str]:
+    """Explain a budget/alert pair that cannot work as intended, or None."""
+    try:
+        budget = float(getattr(cfg, "budget_limit", 0.0))
+        alert = float(getattr(cfg, "alert_threshold", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if alert >= budget:
+        return (
+            f"alert (${alert:.2f}) is not below the budget (${budget:.2f}), "
+            "so the run will stop before it ever warns"
+        )
+    return None
 
 
 class SettingsScreen(ModalScreen):
@@ -486,6 +570,10 @@ class SettingsScreen(ModalScreen):
         super().__init__()
         self._cfg = cfg
         self._editing: Optional[_Setting] = None
+        # A warning about the row just changed (not saved, budget below the
+        # alert). Rebuilding the list re-highlights the row, and the hint
+        # handler would otherwise paint over the warning a moment later.
+        self._notice: Optional[tuple] = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-box"):
@@ -532,6 +620,11 @@ class SettingsScreen(ModalScreen):
         if setting is None:
             status.update("")
             return
+        if self._notice is not None:
+            if self._notice[0] == setting.key:
+                status.update(self._notice[1])
+                return
+            self._notice = None
         extra = ""
         if setting.key in _SECURITY_KEYS:
             extra = "  [yellow]— changes what the builder may do[/yellow]"
@@ -600,35 +693,37 @@ class SettingsScreen(ModalScreen):
         app = self.app
         if isinstance(app, AimandshootApp):
             app.note_config_change(setting, shown)
+        self._rebuild()
         if setting.persist:
             self._persist(setting, value)
-        self._rebuild()
+        if setting.key in ("budget_limit", "alert_threshold"):
+            warning = budget_warning(self._cfg)
+            if warning:
+                self._notify(setting, f"[yellow]⚠ {escape(warning)}[/yellow]")
 
     def _persist(self, setting: _Setting, value) -> None:
         """Write the change through to the project's config.yaml.
 
-        Best-effort: a session that cannot write its config is still a session
-        whose setting changed, and failing the edit because the file is
-        read-only would be the wrong trade.
+        A session that cannot write its config is still a session whose
+        setting changed, so the edit stands — but the failure is shown,
+        because otherwise the old value comes back on the next launch with
+        nothing to say why.
         """
-        try:
-            from ..cli import _persist_config
-
-            if setting.kind == "model":
-                _persist_config(
-                    self._cfg.root,
-                    architect_model=self._cfg.architect_model,
-                    builder_model=self._cfg.builder_model,
-                )
-            else:
-                _persist_config(
-                    self._cfg.root, **{setting.key: _yaml_value(setting, value)}
-                )
-        except Exception:
-            pass
+        error = persist_setting(self._cfg, setting, value)
+        if error:
+            self._notify(
+                setting,
+                f"[yellow]⚠ applied for this session, but not saved to "
+                f"config.yaml — {escape(error)}[/yellow]",
+            )
 
     def _report(self, markup: str) -> None:
         self.query_one("#settings-status", Static).update(f"  {markup}")
+
+    def _notify(self, setting: _Setting, markup: str) -> None:
+        """Show a warning that stays while its row is highlighted."""
+        self._notice = (setting.key, f"  {markup}")
+        self._report(markup)
 
     # -- events ----------------------------------------------------------
 
@@ -950,6 +1045,13 @@ class AimandshootApp(App):
         self._waiting = False
         self._decision: Optional[str] = None
         self._event = threading.Event()
+        # A decision typed while a turn is still running (/pause, /rollback).
+        # It used to go through _decide, which only means something while the
+        # orchestrator is parked in wait_for_decision — so mid-turn it was
+        # overwritten the moment the gate opened, and lost without a word.
+        # Now it waits here and answers the next gate itself.
+        self._queued_decision: Optional[str] = None
+        self._queue_lock = threading.Lock()
         self._plan_store = None  # injected by orchestrator via set_store()
         self._turn_summary = None  # injected by approvals via set_turn_data()
         self._session_config = None  # injected via set_session_config()
@@ -974,7 +1076,7 @@ class AimandshootApp(App):
             ("/constraint ", "Standing rule — applies to every turn"),
             ("/plan ", "Discuss mode — sends to the architect"),
             ("/skip", "Skip current task"),
-            ("/rollback", "Rollback last turn"),
+            ("/rollback", "Undo a turn (pending, running, or last approved)"),
             ("/pause", "Pause session"),
             ("/settings", "Open the settings screen"),
             ("/model ", "Switch model: architect|builder <id>"),
@@ -1235,7 +1337,7 @@ class AimandshootApp(App):
         except Exception:
             return
         if self._mode == "confirm":
-            bar.update(CONFIRM_ROLLBACK)
+            bar.update(_CONFIRM_MENUS.get(self._confirm_kind, CONFIRM_ROLLBACK))
         elif self._input_mode in _CAPTURE_MODES:
             bar.update(_CAPTURE_MODES[self._input_mode].menu)
         elif self._input_mode == "command":
@@ -1246,8 +1348,13 @@ class AimandshootApp(App):
             bar.update(MENU_WAITING)
         else:
             elapsed = int(time.monotonic() - self._busy_since)
+            queued = {
+                "p": "  ·  [yellow]⏸ pause queued[/yellow]",
+                "rollback_confirmed": "  ·  [yellow]↶ discard queued[/yellow]",
+            }.get(self._queued_decision or "", "")
             bar.update(
-                f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]  ·  "
+                f"  [dim]⏳ working — {escape(self._busy_op)}  ({elapsed}s)[/dim]"
+                f"{queued}  ·  "
                 f"[dim][c] settings · \\[/] command · [?] help[/dim]"
             )
 
@@ -1261,12 +1368,43 @@ class AimandshootApp(App):
         Returns: 'a', 'e', 'p', 'reject:<note>', 'o' (confirmed replan),
         or 'rollback_confirmed'.
         """
+        queued = self.take_queued_decision()
+        if queued is not None:
+            return queued
         self._decision = None
         self._event.clear()
         self._waiting = True
         self.call_from_thread(self._show_menu_state)
         self._event.wait()
         return self._decision or ""
+
+    def queue_decision(self, decision: str) -> None:
+        """Hold a decision typed mid-turn until the turn reaches its gate."""
+        with self._queue_lock:
+            self._queued_decision = decision
+
+    def take_queued_decision(self) -> Optional[str]:
+        """Claim the queued decision, announcing it. Orchestrator thread.
+
+        approvals.request_approval calls this in auto mode too: an auto-mode
+        turn never waits for a key, so without it a queued /pause would sit
+        there while the run went on approving turns.
+        """
+        with self._queue_lock:
+            decision, self._queued_decision = self._queued_decision, None
+        if decision is not None:
+            message = {
+                "p": "  [magenta]⏸ pausing — as you asked during the turn; "
+                "its changes are left unapproved[/magenta]",
+                "rollback_confirmed": "  [red]↶ discarding this turn — as you "
+                "asked during it[/red]",
+            }.get(decision, f"  [dim]queued decision: {escape(decision)}[/dim]")
+            try:
+                self.call_from_thread(self._append_transcript, message)
+                self.call_from_thread(self._refresh_menu)
+            except Exception:
+                pass
+        return decision
 
     def _decide(self, decision: str) -> None:
         """Resolve the pending decision and wake the orchestrator thread."""
@@ -1339,6 +1477,60 @@ class AimandshootApp(App):
         self._mode = "menu"
         self._refresh_menu()
 
+    def _confirm_yes(self) -> None:
+        kind = self._confirm_kind
+        if kind == "rollback_queued":
+            self._mode = "menu"
+            if self._waiting:
+                # The gate opened while the question was on screen.
+                self._decide("rollback_confirmed")
+                return
+            self.queue_decision("rollback_confirmed")
+            self.transcript(
+                "  [yellow]↶ discard queued[/yellow] [dim]— this turn's changes "
+                "are undone when it finishes[/dim]"
+            )
+            self._refresh_menu()
+        elif kind == "rollback_last":
+            self._mode = "menu"
+            self._rollback_last_approved()
+            self._refresh_menu()
+        else:
+            self._decide("rollback_confirmed")
+
+    def _rollback_last_approved(self) -> None:
+        """Undo the most recent approved turn. Only offered once the run has
+        stopped, when nothing else is writing the plan store — the same state
+        `aimandshoot rollback` runs in from the shell."""
+        store = self._get_store()
+        if store is None:
+            self.transcript("  [red]✖ no plan store attached[/red]")
+            return
+        try:
+            from ..state.snapshots import RollbackError, rollback_last
+
+            result = rollback_last(store)
+        except RollbackError as exc:
+            self.transcript(f"  [red]✖ rollback: {escape(str(exc))}[/red]")
+            return
+        except Exception as exc:  # noqa: BLE001 — shown, not raised
+            self.transcript(
+                f"  [red]✖ rollback failed: {escape(type(exc).__name__)}: "
+                f"{escape(str(exc))}[/red]"
+            )
+            return
+        try:
+            store.append_audit(
+                "human_command",
+                {"command": "/rollback", "target_turn": result.target_turn},
+            )
+        except Exception:
+            pass
+        self.transcript(
+            f"  [red]↶ rolled back to turn {result.target_turn}[/red] "
+            f"[dim]— {len(result.files_restored)} file(s) restored[/dim]"
+        )
+
     def _toggle_plan_band(self) -> None:
         band = self._base().query_one("#plan-band", Static)
         band.display = not band.display
@@ -1376,7 +1568,7 @@ class AimandshootApp(App):
 
         if self._mode == "confirm":
             if key == "y":
-                self._decide("rollback_confirmed")
+                self._confirm_yes()
                 return True
             if key in ("n", "escape"):
                 self._cancel_confirm()
@@ -1631,10 +1823,25 @@ class AimandshootApp(App):
             self.transcript(f"  [yellow]⏭ skipped:[/yellow] {escape(task_name[:60])}")
 
         elif cmd == "/rollback":
-            self._enter_confirm("rollback")
+            if self._waiting:
+                self._enter_confirm("rollback")
+            elif self._ended:
+                self._enter_confirm("rollback_last")
+            else:
+                self._enter_confirm("rollback_queued")
 
         elif cmd == "/pause":
-            self._decide("p")
+            if self._waiting:
+                self._decide("p")
+            elif self._ended:
+                self.transcript("  [dim]the run is already stopped[/dim]")
+            else:
+                self.queue_decision("p")
+                self.transcript(
+                    "  [magenta]⏸ pause queued[/magenta] [dim]— the run stops "
+                    "when this turn finishes, before it is approved[/dim]"
+                )
+                self._refresh_menu()
 
         elif cmd == "/help":
             help_text = "  ".join(c[0].strip() for c in self._commands)
@@ -1685,6 +1892,7 @@ class AimandshootApp(App):
             self.transcript(
                 f"  [cyan]⚙ effort → {value}[/cyan] [dim](applies next turn)[/dim]"
             )
+            self._persist_slash("effort", value)
 
         elif cmd == "/auto":
             value = args.lower()
@@ -1696,6 +1904,7 @@ class AimandshootApp(App):
                 f"  [cyan]⚙ autonomy → {cfg.approval_mode}[/cyan] "
                 f"[dim](applies next turn)[/dim]"
             )
+            self._persist_slash("approval_mode", cfg.approval_mode)
 
         elif cmd == "/context":
             try:
@@ -1710,17 +1919,28 @@ class AimandshootApp(App):
                 f"  [cyan]⚙ context depth → {depth} recent turn(s)[/cyan] "
                 f"[dim](applies next turn)[/dim]"
             )
+            self._persist_slash("context_depth", depth)
 
         self._render_config()
 
     def _persist_model_choice(self, cfg) -> None:
         """Write the switched models through to the project config.yaml."""
-        try:
-            from ..cli import _persist_models
+        self._persist_slash("architect_model", cfg.architect_model)
 
-            _persist_models(cfg.root, cfg.architect_model, cfg.builder_model)
-        except Exception:
-            pass  # persistence is best-effort; the live session already changed
+    def _persist_slash(self, key: str, value) -> None:
+        """Persist a slash-command change the same way the settings screen
+        does. They used to disagree: the screen saved effort, autonomy and
+        context, `/effort`, `/auto` and `/context` did not, so the same change
+        survived a restart or not depending on how it was typed."""
+        cfg = self._session_config
+        if cfg is None:
+            return
+        error = persist_setting(cfg, _setting(key), value)
+        if error:
+            self.transcript(
+                f"  [yellow]⚠ applied for this session, but not saved to "
+                f"config.yaml — {escape(error)}[/yellow]"
+            )
 
     # ------------------------------------------------------------------
     # Lifecycle

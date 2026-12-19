@@ -17,6 +17,8 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Optional
 
+from rich.markup import escape
+
 
 class Decision(Enum):
     APPROVE = auto()
@@ -75,6 +77,16 @@ def request_approval(
     Falls back to plain terminal if TUI is not running.
     """
     from .tui import get_app
+
+    # A /pause or /rollback typed while the turn ran answers this gate first,
+    # in either approval mode.
+    app = get_app()
+    if app is not None and hasattr(app, "take_queued_decision"):
+        queued = app.take_queued_decision()
+        if queued is not None:
+            app.set_turn_data(summary)
+            _push_summary(app, summary)
+            return _parse_decision(queued, summary.file_diffs)
 
     # Auto-approve path
     if (
@@ -135,14 +147,14 @@ def unified_diff_text(diff: FileDiff) -> str:
 
 def _push_summary(app, summary: TurnSummary, auto: bool = False) -> None:
     """Format turn summary as Rich markup and push to summary panel."""
-    kind = "OPUS PLAN UPDATE" if summary.is_opus_update else f"TURN {summary.turn}"
+    kind = "ARCHITECT PLAN UPDATE" if summary.is_opus_update else f"TURN {summary.turn}"
     retry = f"  (retry {summary.retry_count})" if summary.retry_count else ""
     auto_note = "  [dim]auto-approved[/dim]" if auto else ""
 
     lines = [
         f"  [bold cyan]● {kind}[/bold cyan]{retry}{auto_note}",
         f"  [dim]─────────────────────────────────────────[/dim]",
-        f"  [bold]What was done:[/bold] {summary.what_was_done.strip() or '(none)'}",
+        f"  [bold]What was done:[/bold] {escape(summary.what_was_done.strip()) or '(none)'}",
     ]
 
     # Test result
@@ -156,18 +168,18 @@ def _push_summary(app, summary: TurnSummary, auto: bool = False) -> None:
         file_parts = []
         for d in summary.file_diffs:
             if d.is_new:
-                file_parts.append(f"[green]+{d.path}[/green]")
+                file_parts.append(f"[green]+{escape(d.path)}[/green]")
             elif d.is_deleted:
-                file_parts.append(f"[red]-{d.path}[/red]")
+                file_parts.append(f"[red]-{escape(d.path)}[/red]")
             else:
-                file_parts.append(f"[yellow]~{d.path}[/yellow]")
+                file_parts.append(f"[yellow]~{escape(d.path)}[/yellow]")
         lines.append(f"  [bold]Files:[/bold] {' '.join(file_parts)}")
     else:
         lines.append("  [dim]No file changes this turn.[/dim]")
 
     # Next task
     if summary.next_task:
-        lines.append(f"  [bold]Next:[/bold] {summary.next_task.strip()}")
+        lines.append(f"  [bold]Next:[/bold] {escape(summary.next_task.strip())}")
 
     app.set_summary("\n".join(lines))
 
