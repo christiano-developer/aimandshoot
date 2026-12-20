@@ -28,10 +28,13 @@ jobs:
   app:
     runs-on: macos-15
     timeout-minutes: 30
-    env:
-      AIMANDSHOOT_RUNTIME_DIR: ${{ runner.temp }}/rt
     steps:
       - uses: actions/checkout@v4
+
+      # A private sessions folder for this job (runner context isn't
+      # available in job-level env).
+      - name: Runtime dir
+        run: echo "AIMANDSHOOT_RUNTIME_DIR=$RUNNER_TEMP/rt" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
