@@ -51,9 +51,28 @@ jobs:
           xcodebuild -version
           swift --version
 
+      # On recent SDKs @State/@Bindable are macros whose plugin ships only
+      # with full Xcode; the app must build with Command Line Tools alone.
+      - name: No Xcode-only SwiftUI macros
+        working-directory: macos
+        run: |
+          if grep -rnE '^[[:space:]]*@(State|Bindable)([^[:alnum:]_]|$)' Sources; then
+            echo "::error::Use plain State values / explicit Bindings instead (see README)"; exit 1
+          fi
+
       - name: Build app
         working-directory: macos
         run: swift build
+
+      - name: Build app with Command Line Tools only
+        working-directory: macos
+        run: |
+          if [ -d /Library/Developer/CommandLineTools/usr/bin ]; then
+            DEVELOPER_DIR=/Library/Developer/CommandLineTools swift --version
+            DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build --build-path .build-clt
+          else
+            echo "Command Line Tools not installed on this runner; skipped"
+          fi
 
       - name: Swift unit tests
         working-directory: macos
