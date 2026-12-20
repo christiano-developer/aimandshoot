@@ -61,11 +61,12 @@ class Connection:
         self._sub_id: Optional[int] = None
         self._subscribe_after: Optional[int] = None
         self._closed = threading.Event()
+        self._draining = threading.Event()
 
     # -- output ------------------------------------------------------------
 
     def send(self, frame: dict) -> None:
-        if self._closed.is_set():
+        if self._closed.is_set() or self._draining.is_set():
             return
         try:
             self._out.put_nowait(frame)
@@ -90,7 +91,7 @@ class Connection:
         reader = LineReader(self.sock)
         try:
             self.sock.settimeout(HELLO_TIMEOUT)
-            while not self._closed.is_set():
+            while not self._closed.is_set() and not self._draining.is_set():
                 try:
                     frame = reader.read()
                 except socket.timeout:
@@ -104,10 +105,13 @@ class Connection:
                 self._handle(frame)
         except ProtocolError as e:
             self.send(err(None, e.code, e.message))
+            self.close_after_flush()
+            return
         except OSError:
             pass
-        finally:
-            self.close()
+        if self._draining.is_set():
+            return  # the writer closes once the last frame is out
+        self.close()
 
     def _handle(self, frame: dict) -> None:
         req_id = frame.get("id")
@@ -118,7 +122,7 @@ class Connection:
             return
         if not self.authed and method != "hello":
             self.send(err(req_id, E_UNAUTHORIZED, "send hello first"))
-            self.close()
+            self.close_after_flush()
             return
         try:
             result = self.server.dispatch(self, method, params)
@@ -130,7 +134,7 @@ class Connection:
         except ProtocolError as e:
             self.send(err(req_id, e.code, e.message))
             if e.code in (E_UNAUTHORIZED, E_UNSUPPORTED_VERSION):
-                self.close()
+                self.close_after_flush()
         except Exception as e:  # never let one bad request kill the session
             log.exception("link: %s failed", method)
             self.send(err(req_id, E_INTERNAL, str(e)))
@@ -144,6 +148,16 @@ class Connection:
     def subscribe(self, since: Optional[int]) -> None:
         if self._sub_id is None:
             self._sub_id = self.server.hub.subscribe(self.send, since=since)
+
+    def close_after_flush(self) -> None:
+        """Send what is queued (e.g. an error reply), then close."""
+        if self._draining.is_set() or self._closed.is_set():
+            return
+        self._draining.set()
+        try:
+            self._out.put_nowait(_CLOSE)
+        except queue.Full:
+            self.close()
 
     def close(self) -> None:
         if self._closed.is_set():

@@ -102,8 +102,11 @@ def cmd_attach(args, root=None) -> None:
 
     state: dict = {"approval": None}
     out_lock = threading.Lock()
+    ready = threading.Event()
 
     def on_event(ev: dict) -> None:
+        if not ready.is_set() and ev.get("event") == "client.attached":
+            return  # our own arrival, before the header is printed
         text = _render(ev, state)
         if text:
             with out_lock:
@@ -117,6 +120,7 @@ def cmd_attach(args, root=None) -> None:
         sys.exit(1)
     snap = hello.get("snapshot", {})
     print(f"Attached to {entry.project_name} ({entry.session_id[:8]}), state {snap.get('state')}.")
+    ready.set()
     for ev in (snap.get("recent_logs") or [])[-10:]:
         on_event(ev)
     pending = snap.get("pending_approval")

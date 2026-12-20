@@ -133,7 +133,16 @@ def is_alive(entry: SessionEntry) -> bool:
 def list_sessions(runtime: Optional[Path] = None, cleanup: bool = True) -> list[SessionEntry]:
     """Live sessions, newest first. Dead entries are removed when cleanup=True."""
     out: list[SessionEntry] = []
-    for path in sorted(sessions_dir(runtime).glob("*.json")):
+    sdir = sessions_dir(runtime)
+    if cleanup:
+        # Half-written entries from a process killed mid-write.
+        for tmp in sdir.glob(".*.tmp"):
+            try:
+                if time.time() - tmp.stat().st_mtime > 60:
+                    tmp.unlink()
+            except OSError:
+                pass
+    for path in sorted(sdir.glob("*.json")):
         entry = read_entry(path)
         if entry is None:
             continue

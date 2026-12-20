@@ -11,10 +11,9 @@ the agent runs exactly as before, just without remote control.
 from __future__ import annotations
 
 import atexit
-import os
 import signal
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -41,14 +40,25 @@ class LinkHandle:
     frontend: object
     runtime: Optional[Path] = None
     _closed: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def write_state(self, state: str) -> None:
+        # Serialised with close(): a state write racing shutdown must not
+        # re-create an entry that close() just removed.
+        with self._lock:
+            if self._closed:
+                return
+            self.entry.state = state
+            write_entry(self.entry, self.runtime)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        set_active_hub(None)
-        self.server.stop()
-        remove_entry(self.entry, self.runtime)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            set_active_hub(None)
+            self.server.stop()
+            remove_entry(self.entry, self.runtime)
 
 
 def _mirror_dashboard(dashboard, hub: Hub) -> None:
@@ -100,9 +110,11 @@ def start_link(orch, app=None, headless: bool = False,
         entry = new_entry(Path(orch.config.root), headless=headless, runtime=runtime)
         frontend = HeadlessFrontend() if app is None else TuiFrontend(app)
 
+        box: dict = {}
+
         def on_state(state: str) -> None:
-            entry.state = state
-            write_entry(entry, runtime)
+            if "handle" in box:
+                box["handle"].write_state(state)
 
         hub = Hub(orch.store, entry.public(), frontend, on_state=on_state)
         server = LinkServer(hub, entry.socket, entry.token)
@@ -113,6 +125,7 @@ def start_link(orch, app=None, headless: bool = False,
         _mirror_dashboard(orch.dashboard, hub)
         set_active_hub(hub)
         handle = LinkHandle(entry, hub, server, frontend, runtime)
+        box["handle"] = handle
         atexit.register(handle.close)
         log.info("link: session %s listening on %s", entry.session_id, entry.socket)
         return handle
@@ -154,7 +167,10 @@ def run_headless(orch, runtime: Optional[Path] = None, out=print) -> int:
         f"Attach with the Mac app or `aimandshoot attach {handle.entry.session_id[:8]}`. "
         "Ctrl+C stops it."
     )
-    prev_term = signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGINT))
+    def _on_term(*_):
+        raise KeyboardInterrupt  # handlers run on the main thread: unwinds the join below
+
+    prev_term = signal.signal(signal.SIGTERM, _on_term)
     t = threading.Thread(target=_runner, name="aimandshoot-headless", daemon=True)
     t.start()
     try:
