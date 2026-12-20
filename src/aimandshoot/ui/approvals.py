@@ -75,6 +75,11 @@ def request_approval(
     Falls back to plain terminal if TUI is not running.
     """
     from .tui import get_app
+    from ..link.hub import active_hub
+
+    # The session link (Mac app, `aimandshoot attach`) is a second source of
+    # answers when it is running. First answer wins — key press or remote.
+    hub = active_hub()
 
     # Auto-approve path
     if (
@@ -86,6 +91,8 @@ def request_approval(
         if app:
             app.set_turn_data(summary)
             _push_summary(app, summary, auto=True)
+        if hub is not None and hub.auto_decision(summary) is not None:
+            return ApprovalResult(decision=Decision.PAUSE)  # remote asked to pause
         return ApprovalResult(decision=Decision.APPROVE)
 
     app = get_app()
@@ -94,8 +101,11 @@ def request_approval(
         # diffs and test output while the decision is pending.
         app.set_turn_data(summary)
         _push_summary(app, summary)
-        raw = app.wait_for_decision()
+        raw = hub.wait_for_decision(summary) if hub else app.wait_for_decision()
         return _parse_decision(raw, summary.file_diffs)
+    elif hub is not None and hub.frontend.name == "headless":
+        # `start --headless`: no terminal to ask, only attached clients.
+        return _parse_decision(hub.wait_for_decision(summary), summary.file_diffs)
     else:
         # Fallback: plain terminal
         return _plain_approval(summary)
