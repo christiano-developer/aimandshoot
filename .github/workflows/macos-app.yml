@@ -1,0 +1,87 @@
+# Builds and tests the macOS app, and checks the Swift client against a real
+# Python CLI session on macOS (LOCAL_PEERCRED, sockets, protocol).
+# Kept separate from ci.yml; owned by aas-release once merged.
+name: macOS app
+
+on:
+  push:
+    paths:
+      - "macos/**"
+      - "src/aimandshoot/link/**"
+      - "src/aimandshoot/ui/approvals.py"
+      - "tests/test_link.py"
+      - ".github/workflows/macos-app.yml"
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - "macos/**"
+      - "src/aimandshoot/link/**"
+      - "src/aimandshoot/ui/approvals.py"
+      - "tests/test_link.py"
+      - ".github/workflows/macos-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AIMANDSHOOT_RUNTIME_DIR: ${{ runner.temp }}/rt
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CLI
+        run: pip install -e ".[dev]"
+
+      - name: Python link tests on macOS
+        run: python -m pytest tests/test_link.py -q
+
+      - name: Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build app
+        working-directory: macos
+        run: swift build
+
+      - name: Swift unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Swift ↔ Python interop
+        run: |
+          python macos/scripts/seed_mock_project.py "$RUNNER_TEMP/demo"
+          cd "$RUNNER_TEMP/demo"
+          PROVIDER=mock MOCK_MODE=realistic MOCK_PROJECT_ROOT="$RUNNER_TEMP/demo" \
+            nohup aimandshoot start --headless > "$RUNNER_TEMP/session.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/session.pid"
+          cd "$GITHUB_WORKSPACE/macos"
+          for i in $(seq 1 30); do aimandshoot sessions | grep -q demo && break; sleep 1; done
+          aimandshoot sessions
+          AIMANDSHOOT_INTEROP=1 swift test --filter InteropTests
+          kill -TERM "$(cat "$RUNNER_TEMP/session.pid")" || true
+          sleep 2
+          cat "$RUNNER_TEMP/session.log"
+          grep -q '"source": "link"' "$RUNNER_TEMP/demo/.aimandshoot/audit.jsonl" \
+            || grep -q '"source":"link"' "$RUNNER_TEMP/demo/.aimandshoot/audit.jsonl"
+          test -z "$(ls -A "$AIMANDSHOOT_RUNTIME_DIR/sessions")"
+
+      - name: Bundle aimandshoot.app
+        working-directory: macos
+        run: |
+          scripts/make-app.sh
+          ditto -c -k --keepParent build/aimandshoot.app build/aimandshoot-app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aimandshoot-app-unsigned
+          path: macos/build/aimandshoot-app.zip
+          retention-days: 14
