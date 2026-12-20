@@ -55,9 +55,7 @@ public final class SessionClient: @unchecked Sendable {
             throw LinkError(code: "unauthorized", message: "The registry entry has no token.")
         }
         let sock = try UnixSocket.connect(path: entry.socket)
-        lock.lock()
-        socket = sock
-        lock.unlock()
+        lock.withLock { socket = sock }
         let reader = Thread { [weak self] in self?.readLoop(sock) }
         reader.name = "aimandshoot-link-\(entry.shortID)"
         reader.start()
@@ -77,26 +75,20 @@ public final class SessionClient: @unchecked Sendable {
 
     @discardableResult
     public func call(_ method: String, _ params: [String: JSONValue] = [:]) async throws -> JSONValue {
-        lock.lock()
-        guard let sock = socket, !finished else {
-            lock.unlock()
-            throw LinkError.disconnected
+        // withLock, not lock()/unlock(): those are unavailable across awaits.
+        let (sock, id): (UnixSocket, Int) = try lock.withLock {
+            guard let sock = socket, !finished else { throw LinkError.disconnected }
+            nextID += 1
+            return (sock, nextID)
         }
-        nextID += 1
-        let id = nextID
-        lock.unlock()
 
         let data = try FrameCodec.encodeRequest(id: id, method: method, params: params)
         return try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            pending[id] = cont
-            lock.unlock()
+            lock.withLock { pending[id] = cont }
             do {
                 try sock.write(data)
             } catch {
-                lock.lock()
-                let c = pending.removeValue(forKey: id)
-                lock.unlock()
+                let c = lock.withLock { pending.removeValue(forKey: id) }
                 c?.resume(throwing: error)
             }
         }
@@ -124,9 +116,7 @@ public final class SessionClient: @unchecked Sendable {
     }
 
     public func close() {
-        lock.lock()
-        let sock = socket
-        lock.unlock()
+        let sock = lock.withLock { socket }
         sock?.close()
     }
 
