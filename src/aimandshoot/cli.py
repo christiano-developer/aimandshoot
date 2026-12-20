@@ -176,7 +176,13 @@ def cmd_start(args, root: Path) -> None:
         "approval_mode": "auto" if args.auto else None,
     }
     config = load_config(root, overrides)
-    _run_with_tui(Orchestrator(config))
+    orch = Orchestrator(config)
+    if getattr(args, "headless", False):
+        # No TUI: the Mac app or `aimandshoot attach` drives this session.
+        from .link.attach import run_headless
+
+        sys.exit(run_headless(orch))
+    _run_with_tui(orch, link=not getattr(args, "no_link", False))
 
 
 def cmd_status(args, root: Path) -> None:
@@ -569,6 +575,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_start = sub.add_parser("start", help="Start or resume the agent loop")
     p_start.add_argument("--sandbox", action="store_true")
     p_start.add_argument("--auto", action="store_true")
+    p_start.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without the TUI; approve and steer from the Mac app or `aimandshoot attach`",
+    )
+    p_start.add_argument(
+        "--no-link",
+        action="store_true",
+        help="Don't let other apps or terminals attach to this session",
+    )
 
     sub.add_parser("status")
     sub.add_parser("pause")
@@ -576,6 +592,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume = sub.add_parser("resume")
     p_resume.add_argument("--sandbox", action="store_true")
     p_resume.add_argument("--auto", action="store_true")
+    p_resume.add_argument("--headless", action="store_true")
+    p_resume.add_argument("--no-link", action="store_true")
 
     sub.add_parser("replan")
 
@@ -592,6 +610,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("cost")
     sub.add_parser("configure", help="Set API key and provider")
+
+    p_sessions = sub.add_parser("sessions", help="List running sessions you can attach to")
+    p_sessions.add_argument("--json", action="store_true")
+    p_attach = sub.add_parser("attach", help="Drive a running session from this terminal")
+    p_attach.add_argument("session", nargs="?", default="", help="Session id prefix or project name")
+    p_attach.add_argument("--watch", action="store_true", help="Only watch, don't take commands")
     return parser
 
 
@@ -629,6 +653,8 @@ def main() -> None:
         "audit": cmd_audit,
         "cost": cmd_cost,
         "configure": cmd_configure,
+        "sessions": _cmd_sessions,
+        "attach": _cmd_attach,
     }
     handler = dispatch.get(args.command)
     if handler:
@@ -940,7 +966,23 @@ def run_orchestrator_loop(orch: "Orchestrator", app) -> None:
         orch.store.update_session(status="idle")
 
 
-def _run_with_tui(orch: "Orchestrator") -> None:
+def _cmd_sessions(args, root: Path) -> None:
+    from .link.terminal import cmd_sessions
+
+    cmd_sessions(args, root)
+
+
+def _cmd_attach(args, root: Path) -> None:
+    from .link.terminal import cmd_attach
+
+    cmd_attach(args, root)
+
+
+def _link_enabled(link: bool) -> bool:
+    return link and os.environ.get("AIMANDSHOOT_LINK", "1").lower() not in ("0", "false", "no", "off")
+
+
+def _run_with_tui(orch: "Orchestrator", link: bool = True) -> None:
     """Launch the TUI with the orchestrator running in a background thread."""
     from .ui.tui import AimandshootApp
 
@@ -948,9 +990,20 @@ def _run_with_tui(orch: "Orchestrator") -> None:
     app.set_session_config(orch.config)  # the settings screen edits this object
     app.set_dashboard(orch.dashboard)  # so a budget change reaches the status bar
 
+    handle = None
+    if _link_enabled(link):
+        # Lets the Mac app or `aimandshoot attach` find and drive this session.
+        from .link.attach import start_link
+
+        handle = start_link(orch, app=app)
+
     t = threading.Thread(target=run_orchestrator_loop, args=(orch, app), daemon=True)
     t.start()
-    app.run()
+    try:
+        app.run()
+    finally:
+        if handle is not None:
+            handle.close()
 
 
 if __name__ == "__main__":

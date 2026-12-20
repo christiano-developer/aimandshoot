@@ -1,0 +1,125 @@
+# Builds and tests the macOS app, and checks the Swift client against a real
+# Python CLI session on macOS (LOCAL_PEERCRED, sockets, protocol).
+# Kept separate from ci.yml; owned by aas-release once merged.
+name: macOS app
+
+on:
+  push:
+    paths:
+      - "macos/**"
+      - "src/aimandshoot/link/**"
+      - "src/aimandshoot/ui/approvals.py"
+      - "tests/test_link.py"
+      - ".github/workflows/macos-app.yml"
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - "macos/**"
+      - "src/aimandshoot/link/**"
+      - "src/aimandshoot/ui/approvals.py"
+      - "tests/test_link.py"
+      - ".github/workflows/macos-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    # macos-15 (Xcode 16, Swift 6.1): the macOS 14/15 look, glass compiled out.
+    # macos-26 (Xcode 26+, Swift 6.2+): the Liquid Glass UI must compile.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            glass: "0"
+          - runner: macos-26
+            glass: "1"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # A private sessions folder for this job (runner context isn't
+      # available in job-level env).
+      - name: Runtime dir
+        run: echo "AIMANDSHOOT_RUNTIME_DIR=$RUNNER_TEMP/rt" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CLI
+        run: pip install -e ".[dev]"
+
+      - name: Python link tests on macOS
+        run: python -m pytest tests/test_link.py -q
+
+      - name: Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      # On recent SDKs @State/@Bindable are macros whose plugin ships only
+      # with full Xcode; the app must build with Command Line Tools alone.
+      - name: No Xcode-only SwiftUI macros
+        working-directory: macos
+        run: |
+          if grep -rnE '^[[:space:]]*@(State|Bindable)([^[:alnum:]_]|$)' Sources; then
+            echo "::error::Use plain State values / explicit Bindings instead (see README)"; exit 1
+          fi
+
+      - name: Build app
+        working-directory: macos
+        run: |
+          xcrun --show-sdk-version
+          if [ "${{ matrix.glass }}" = "1" ]; then
+            swift build -Xswiftc -DREQUIRE_LIQUID_GLASS
+          else
+            swift build
+          fi
+
+      - name: Build app with Command Line Tools only
+        working-directory: macos
+        run: |
+          if [ -d /Library/Developer/CommandLineTools/usr/bin ]; then
+            DEVELOPER_DIR=/Library/Developer/CommandLineTools swift --version
+            DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build --build-path .build-clt
+          else
+            echo "Command Line Tools not installed on this runner; skipped"
+          fi
+
+      - name: Swift unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Swift ↔ Python interop
+        run: |
+          python macos/scripts/seed_mock_project.py "$RUNNER_TEMP/demo"
+          cd "$RUNNER_TEMP/demo"
+          PROVIDER=mock MOCK_MODE=realistic MOCK_PROJECT_ROOT="$RUNNER_TEMP/demo" \
+            nohup aimandshoot start --headless > "$RUNNER_TEMP/session.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/session.pid"
+          cd "$GITHUB_WORKSPACE/macos"
+          for i in $(seq 1 30); do aimandshoot sessions | grep -q demo && break; sleep 1; done
+          aimandshoot sessions
+          AIMANDSHOOT_INTEROP=1 swift test --filter InteropTests
+          kill -TERM "$(cat "$RUNNER_TEMP/session.pid")" || true
+          sleep 2
+          cat "$RUNNER_TEMP/session.log"
+          grep -q '"source": "link"' "$RUNNER_TEMP/demo/.aimandshoot/audit.jsonl" \
+            || grep -q '"source":"link"' "$RUNNER_TEMP/demo/.aimandshoot/audit.jsonl"
+          test -z "$(ls -A "$AIMANDSHOOT_RUNTIME_DIR/sessions")"
+
+      - name: Bundle aimandshoot.app
+        working-directory: macos
+        run: |
+          scripts/make-app.sh
+          ditto -c -k --keepParent build/aimandshoot.app build/aimandshoot-app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aimandshoot-app-unsigned-${{ matrix.runner }}
+          path: macos/build/aimandshoot-app.zip
+          retention-days: 14
