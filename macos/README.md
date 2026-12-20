@@ -5,7 +5,8 @@ this Mac, attaches to any of them, and lets you review each turn's diff,
 approve, reject, replan, pause and steer. Several windows, terminals and
 sessions can be connected at the same time. Design: [DESIGN.md](DESIGN.md).
 
-Requires macOS 14 or later, Swift 5.10 or later — either Xcode or just the
+Requires macOS 14 or later (Liquid Glass on macOS 26 and later, when built
+with Swift 6.2+; earlier systems get the previous look), Swift 5.10 or later — either Xcode or just the
 Command Line Tools (`xcode-select --install`) — and the aimandshoot CLI from
 this repo (Python 3.10+).
 
@@ -17,7 +18,8 @@ Every push that touches the app builds it on GitHub's macOS machines.
    (for PR #8: the "macOS app" check on the PR's Checks tab). You need to be
    signed in to GitHub.
 2. Under **Artifacts** at the bottom of the run, download
-   **aimandshoot-app-unsigned**. Unzip it, then double-click the
+   **aimandshoot-app-unsigned-macos-26** (built with the Liquid Glass UI;
+   the `-macos-15` one has the earlier look). Unzip it, then double-click the
    `aimandshoot-app.zip` inside to get `aimandshoot.app`.
 3. The app is ad-hoc signed, not notarized, so macOS blocks the first open.
    Open it once, then go to **System Settings ▸ Privacy & Security** and click

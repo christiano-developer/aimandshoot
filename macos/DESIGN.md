@@ -116,6 +116,17 @@ does, and `hello` refuses a version outside the server's range.
   today — if it ever stores a secret, it goes in the Keychain.
 - **Notifications** are off by default; permission is asked only when you turn
   them on in Settings.
+- **Liquid Glass (macOS 26+):** built from Apple's own APIs, per Apple's
+  guidance. The sidebar, toolbar and inspector get glass from the system, with
+  no custom backgrounds behind them. Glass is used only for the controls layer
+  floating over the content: the decision buttons, the note and steering
+  fields, and notices. The bar is pinned with `safeAreaBar`, so the
+  transcript scrolls under it with the system's scroll-edge effect. Nearby
+  glass shares one `GlassEffectContainer`; Approve is the only tinted control
+  (`.glassProminent`, others `.glass`). The transcript, diffs and test output
+  stay plain, as content. Everything is behind `#if compiler(>=6.2)` and
+  `if #available(macOS 26.0, *)`, so macOS 14/15 keep the earlier look and
+  older toolchains still build.
 - **HIG:** `NavigationSplitView` with a source-list sidebar, toolbar actions,
   an inspector for plan and status, a Settings scene, SF Symbols, system colors
   and materials (light/dark, increased contrast), keyboard shortcuts

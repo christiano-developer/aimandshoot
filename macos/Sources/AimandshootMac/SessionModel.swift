@@ -31,6 +31,8 @@ final class SessionModel {
     private(set) var pauseQueued = false
     var lastError: String?
     var busy = false
+    /// Draft note for the pending decision; cleared for every new turn.
+    var decisionNote = ""
 
     private var client: SessionClient?
     private var pump: Task<Void, Never>?
@@ -124,12 +126,16 @@ final class SessionModel {
             if req.auto == true {
                 append("Turn \(req.turn) auto-approved", .event)
             } else {
+                if pending?.approvalID != req.approvalID { decisionNote = "" }
                 pending = req
                 append(req.kind == "plan_update" ? "Plan update waiting for approval" : "Turn \(req.turn) waiting for approval", .event)
                 Notifier.approvalNeeded(project: entry.projectName, turn: req.turn)
             }
         case "approval.resolved":
-            if pending?.approvalID == d["approval_id"]?.stringValue { pending = nil }
+            if pending?.approvalID == d["approval_id"]?.stringValue {
+                pending = nil
+                decisionNote = ""
+            }
             let decision = d["decision"]?.stringValue ?? "?"
             if decision == "pause" { pauseQueued = false }
             var text = "\(decision.capitalized) by \(d["by"]?.stringValue ?? "?")"

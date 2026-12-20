@@ -26,21 +26,45 @@ struct SteerBar: View {
             .labelsHidden()
             .fixedSize()
 
-            TextField(prompt, text: textState.projectedValue)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(send)
+            field
 
+            sendButton
+                .disabled(trimmed.isEmpty || !session.isAttached)
+                .help("Send to the session")
+        }
+    }
+
+    @ViewBuilder
+    private var field: some View {
+        let f = TextField(prompt, text: textState.projectedValue).onSubmit(send)
+        if LiquidGlass.isAvailable {
+            f.textFieldStyle(.plain)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassCapsule(interactive: true)
+        } else {
+            f.textFieldStyle(.roundedBorder)
+        }
+    }
+
+    @ViewBuilder
+    private var sendButton: some View {
+        if LiquidGlass.isAvailable {
+            Button(action: send) {
+                Label("Send", systemImage: "arrow.up")
+                    .labelStyle(.iconOnly)
+            }
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
+            .secondaryActionStyle()
+        } else {
             Button(action: send) {
                 Label("Send", systemImage: "arrow.up.circle.fill")
                     .labelStyle(.iconOnly)
                     .imageScale(.large)
             }
             .buttonStyle(.borderless)
-            .disabled(trimmed.isEmpty || !session.isAttached)
-            .help("Send to the session")
         }
-        .padding(10)
-        .background(.bar)
     }
 
     private var prompt: String {

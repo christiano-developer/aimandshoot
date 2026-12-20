@@ -22,12 +22,10 @@ struct SessionView: View {
             TranscriptView(lines: session.lines)
             if let req = session.pending {
                 Divider()
-                ApprovalPanel(session: session, request: req)
-                    .id(req.approvalID)  // fresh note field for every turn
+                ApprovalDetails(request: req)
             }
-            Divider()
-            SteerBar(session: session)
         }
+        .bottomControls { ControlsBar(session: session) }
         .navigationTitle(session.entry.projectName)
         .navigationSubtitle(subtitle)
         .inspector(isPresented: $showInspector) {
@@ -76,7 +74,7 @@ struct Banner<Actions: View>: View {
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack {
+        let row = HStack {
             Label(text, systemImage: systemImage)
                 .foregroundStyle(tint)
             Spacer()
@@ -84,7 +82,12 @@ struct Banner<Actions: View>: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.bar)
+        if LiquidGlass.isAvailable {
+            // A floating notice in the controls layer.
+            row.padding(.vertical, 2).glassCard(cornerRadius: 14).padding(.horizontal, 12).padding(.top, 8)
+        } else {
+            row.background(.bar)
+        }
     }
 }
 
