@@ -26,7 +26,17 @@ permissions:
 
 jobs:
   app:
-    runs-on: macos-15
+    # macos-15 (Xcode 16, Swift 6.1): the macOS 14/15 look, glass compiled out.
+    # macos-26 (Xcode 26+, Swift 6.2+): the Liquid Glass UI must compile.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            glass: "0"
+          - runner: macos-26
+            glass: "1"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +72,13 @@ jobs:
 
       - name: Build app
         working-directory: macos
-        run: swift build
+        run: |
+          xcrun --show-sdk-version
+          if [ "${{ matrix.glass }}" = "1" ]; then
+            swift build -Xswiftc -DREQUIRE_LIQUID_GLASS
+          else
+            swift build
+          fi
 
       - name: Build app with Command Line Tools only
         working-directory: macos
@@ -104,6 +120,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: aimandshoot-app-unsigned
+          name: aimandshoot-app-unsigned-${{ matrix.runner }}
           path: macos/build/aimandshoot-app.zip
           retention-days: 14
