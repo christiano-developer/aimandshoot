@@ -6,7 +6,6 @@ struct ContentView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        @Bindable var model = model
         NavigationSplitView {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260)
@@ -26,7 +25,7 @@ struct ContentView: View {
         .onChange(of: model.selection) { _, id in
             if let id { model.open(id) }
         }
-        .fileImporter(isPresented: $model.showNewSession, allowedContentTypes: [.folder]) { result in
+        .fileImporter(isPresented: Binding(get: { model.showNewSession }, set: { model.showNewSession = $0 }), allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { model.launchSession(in: url) }
         }
         .alert("Couldn't Start the Session", isPresented: Binding(

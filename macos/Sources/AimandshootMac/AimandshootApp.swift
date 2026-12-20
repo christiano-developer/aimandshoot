@@ -3,7 +3,11 @@ import SwiftUI
 
 @main
 struct AimandshootApp: App {
-    @State private var model = AppModel()
+    // View state is stored as plain `State` values, not with the `@State`
+    // attribute: in newer SDKs `@State` is a macro whose plugin ships only with
+    // Xcode, so the attribute breaks builds that use Command Line Tools alone.
+    private let modelState = State(wrappedValue: AppModel())
+    private var model: AppModel { modelState.wrappedValue }
 
     var body: some Scene {
         WindowGroup("aimandshoot", id: "main") {

@@ -6,7 +6,10 @@ struct SettingsView: View {
     @AppStorage(SettingsKeys.cliPath) private var cliPath = ""
     @AppStorage(SettingsKeys.runtimeDirectory) private var runtimeDirectory = ""
     @AppStorage(SettingsKeys.notifyOnApproval) private var notify = false
-    @State private var notifyDenied = false
+    // View state is stored as plain `State` values, not with the `@State`
+    // attribute: in newer SDKs `@State` is a macro whose plugin ships only with
+    // Xcode, so the attribute breaks builds that use Command Line Tools alone.
+    private let notifyDeniedState = State(wrappedValue: false)
 
     var body: some View {
         Form {
@@ -41,11 +44,11 @@ struct SettingsView: View {
                         guard on else { return }
                         Notifier.requestPermission { granted in
                             Task { @MainActor in
-                                if !granted { notify = false; notifyDenied = true }
+                                if !granted { notify = false; notifyDeniedState.wrappedValue = true }
                             }
                         }
                     }
-                if notifyDenied {
+                if notifyDeniedState.wrappedValue {
                     Text("Notifications are turned off for aimandshoot in System Settings ▸ Notifications.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

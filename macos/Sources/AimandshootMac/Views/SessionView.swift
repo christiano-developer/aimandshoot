@@ -2,7 +2,7 @@ import AimandshootLink
 import SwiftUI
 
 struct SessionView: View {
-    @Bindable var session: SessionModel
+    let session: SessionModel
     @SceneStorage("showInspector") private var showInspector = true
 
     var body: some View {

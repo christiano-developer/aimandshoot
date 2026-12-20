@@ -5,8 +5,25 @@ this Mac, attaches to any of them, and lets you review each turn's diff,
 approve, reject, replan, pause and steer. Several windows, terminals and
 sessions can be connected at the same time. Design: [DESIGN.md](DESIGN.md).
 
-Requires macOS 14 or later, Xcode 15.3+ (Swift 5.10), and the aimandshoot CLI
-from this repo (Python 3.10+).
+Requires macOS 14 or later, Swift 5.10 or later — either Xcode or just the
+Command Line Tools (`xcode-select --install`) — and the aimandshoot CLI from
+this repo (Python 3.10+).
+
+## No build tools? Use the prebuilt app
+
+Every push that touches the app builds it on GitHub's macOS machines.
+
+1. Open the repo's **Actions** tab, then the latest **macOS app** run
+   (for PR #8: the "macOS app" check on the PR's Checks tab). You need to be
+   signed in to GitHub.
+2. Under **Artifacts** at the bottom of the run, download
+   **aimandshoot-app-unsigned**. Unzip it, then double-click the
+   `aimandshoot-app.zip` inside to get `aimandshoot.app`.
+3. The app is ad-hoc signed, not notarized, so macOS blocks the first open.
+   Open it once, then go to **System Settings ▸ Privacy & Security** and click
+   **Open Anyway** next to the message about aimandshoot. Or, in Terminal:
+   `xattr -dr com.apple.quarantine aimandshoot.app`
+   It's built for Apple silicon (arm64).
 
 ## Try it
 
@@ -26,6 +43,12 @@ swift run aimandshoot-mac            # quickest
 # or: open Package.swift in Xcode and press Run
 # or: scripts/make-app.sh && open build/aimandshoot.app
 ```
+
+If a build stops with *plugin for module 'SwiftUIMacros' not found*, the
+source is older than this fix: pull the latest branch. The app avoids
+SwiftUI's `@State` and `@Bindable` attributes because on recent SDKs they are
+macros whose plugin ships only with full Xcode; CI fails if they come back.
+`swift --version` and `xcode-select -p` show which toolchain you're using.
 
 From another terminal, `aimandshoot sessions` lists the same sessions and
 `aimandshoot attach <id>` drives one without the app.

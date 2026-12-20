@@ -6,7 +6,11 @@ import SwiftUI
 struct ApprovalPanel: View {
     let session: SessionModel
     let request: ApprovalRequest
-    @State private var note = ""
+    // View state is stored as plain `State` values, not with the `@State`
+    // attribute: in newer SDKs `@State` is a macro whose plugin ships only with
+    // Xcode, so the attribute breaks builds that use Command Line Tools alone.
+    private let noteState = State(wrappedValue: "")
+    private var note: String { noteState.wrappedValue }
     @FocusState private var noteFocused: Bool
 
     private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -64,7 +68,7 @@ struct ApprovalPanel: View {
             }
 
             TextField("Note for the next turn — or why you're rejecting or replanning",
-                      text: $note, axis: .vertical)
+                      text: noteState.projectedValue, axis: .vertical)
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .focused($noteFocused)

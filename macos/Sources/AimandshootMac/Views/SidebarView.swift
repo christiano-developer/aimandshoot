@@ -10,8 +10,7 @@ struct SidebarView: View {
     private var others: [SessionEntry] { model.sessions.filter { $0.state != "waiting_approval" } }
 
     var body: some View {
-        @Bindable var model = model
-        List(selection: $model.selection) {
+        List(selection: Binding(get: { model.selection }, set: { model.selection = $0 })) {
             if !waiting.isEmpty {
                 Section("Waiting for You") {
                     ForEach(waiting) { row($0) }
