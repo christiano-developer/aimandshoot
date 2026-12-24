@@ -80,10 +80,39 @@ VERTEX_REGION=us-east5
 PROVIDER=google
 GEMINI_API_KEY=...
 
+# Your Claude plan, through the local claude CLI (no API key)
+PROVIDER=claude-cli
+
 # Mock mode (for development/testing)
 PROVIDER=mock
 MOCK_MODE=realistic
 ```
+
+### Run on your Claude plan (`claude-cli`)
+
+`PROVIDER=claude-cli` uses the [Claude Code](https://claude.com/claude-code) CLI as
+the model API, so you can try aimandshoot without API credits:
+
+```bash
+claude auth login                      # once, with your Claude plan
+PROVIDER=claude-cli aimandshoot init --goal "Build a word counter with tests"
+PROVIDER=claude-cli aimandshoot start
+```
+
+- **Model**: `claude-opus-5-6` plans and builds. Effort defaults to `high`; set
+  `effort` in `config.yaml` to change it.
+- **Tools**: the CLI only answers. Its own tools, hooks, MCP servers and `CLAUDE.md`
+  are off, and aimandshoot runs every file edit and command behind its usual guards.
+- **Billing**: `ANTHROPIC_API_KEY` and other `ANTHROPIC_*` variables are not passed to
+  the CLI, and a sign-in billed as API usage is refused. aimandshoot never reads your login.
+- **Plan limits**: the run stops when the plan's limit is reached; resume it with
+  `aimandshoot start`. If your account has extra usage turned on, the run stops at 95%
+  of a limit so that it does not go on to paid credits. That check uses the figures from
+  the previous reply, so turn extra usage off in your Claude settings if you need a guarantee.
+- **Cost**: shown as `≈$`, an estimate at API list prices. It still counts towards
+  `budget_limit`.
+- **Speed**: every step starts a new CLI process and resends the conversation, so turns
+  are slower than with an API key. `max_output_tokens` is not applied.
 
 ### Usage
 
@@ -217,7 +246,7 @@ aimandshoot has built-in guards to prevent dangerous file operations:
 ## Architecture
 
 ```
-User ─── CLI/Wizard ─── Orchestrator ─┬── Router ──── Anthropic / Vertex / Mock
+User ─── CLI/Wizard ─── Orchestrator ─┬── Router ──── Anthropic / Vertex / Gemini / Claude CLI / Mock
                                        ├── Assembler ── Plan Store (filesystem)
                                        ├── Parser ───── XML response extraction
                                        ├── Tools ────── write_file, str_replace, read_file, run_bash, list_files

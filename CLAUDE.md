@@ -138,6 +138,7 @@ state), `providers/` (model clients), `prompts/` (prompt build/parse), `ui/` (hu
 | `state/snapshots.py` | Rollback logic (undo turns) | `rollback_last()`, `rollback_to()` |
 | `state/audit.py` | Cost tracking, budget enforcement, report formatting | `record_turn_cost()`, `enforce_budget()` |
 | `providers/router.py` | Sends prompts to Anthropic/Vertex/Gemini/Mock, handles retries; tool-use conversations | `call_model()`, `ModelConversation` |
+| `providers/claude_cli.py` | `PROVIDER=claude-cli`: drives `claude -p` as a model API, JSON replies → `ToolCall`s | `ClaudeCLIClient`, `CLIConversation` |
 | `providers/mock_runner.py` | Scripted todo-app scenario for offline testing | `SmartMockClient`, `DumbMockClient` |
 | `prompts/assembler.py` | Builds structured XML prompts with token budgets | `assemble_prompt()`, `assemble_opus_replan_prompt()` |
 | `prompts/parser.py` | Extracts `<task_result>`, `<plan_diff>`, `<outcome_summary>` | `parse_response()` |
@@ -238,6 +239,7 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
 | `anthropic` | `ANTHROPIC_API_KEY` | Direct Anthropic API |
 | `vertex` | Google ADC (`gcloud auth application-default login`) | `VERTEX_PROJECT_ID`, `VERTEX_REGION` |
 | `google` / `vertex-gemini` | `GEMINI_API_KEY` (preferred) or `GOOGLE_API_KEY`; ADC for vertex-gemini | Gemini via `[gemini]` extra; defaults: 3.1 Pro Preview architect / 3.5 Flash builder |
+| `claude-cli` | The local `claude` CLI's plan sign-in (`claude auth login`) | No key; `claude-opus-5-6` for both roles, effort defaults to `high` |
 | `mock` | None | `MOCK_MODE=realistic\|dumb`, `MOCK_PROJECT_ROOT` |
 
 ## Safety Invariants (do not regress these)
@@ -360,6 +362,14 @@ The architect (init / replan / escalation) stays single-shot `call_model()` — 
   `snapshots/turn_NNNN/` are keyed by it, so resetting it (e.g. when a new goal retires the
   old plan) would overwrite existing records and leave rollback restoring files from two
   different plans. `archive_plans()` retires the *plan*; the ledger stays append-only.
+- **`claude-cli` stays on the plan, and the CLI is only ever a model.** The child environment
+  drops every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*` variable (an API key there silently switches
+  the CLI to paid usage), and `claude auth status` must report an allowlisted plan sign-in. An
+  account with extra usage enabled does *not* stop at its limit — the CLI goes on and bills
+  credits — so `_watch_plan` reads each reply's `rate_limit_event` (the reason for `--verbose`)
+  and refuses the next call at 95%. `--tools ""` is what keeps file work behind this repo's
+  guards. `--bare` cannot replace `--safe-mode`: it never reads the plan sign-in. Never log
+  `claude auth status`; it contains the account's email.
 - **Auth failures are terminal, not retryable.** 401/403 raise `AuthError`; the run stops with a
   provider-specific hint instead of spending retries and an architect escalation on a credential
   the model cannot fix. The TUI never tears itself down on exit — an unexplained disappearance
