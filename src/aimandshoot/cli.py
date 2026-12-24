@@ -37,7 +37,9 @@ from .providers.router import (
     GEMINI_3_1_PRO,
     GEMINI_3_5_FLASH,
     OPUS,
+    OPUS_5_6,
     PROVIDER_MODELS,
+    RouterError,
     SONNET,
 )
 from .state.plan_store import PlanStore
@@ -75,9 +77,11 @@ def _load_credentials(root: Path | None = None):
 def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
     config_path = root / "config.yaml"
     raw: dict = {}
+    has_project_effort = False
     if config_path.exists():
         with config_path.open() as f:
             raw = yaml.safe_load(f) or {}
+        has_project_effort = "effort" in raw
     else:
         # Fall back to bundled default config when no project-level config exists
         try:
@@ -110,6 +114,16 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
             architect_model = GEMINI_3_1_PRO
         if builder_model == SONNET:
             builder_model = GEMINI_3_5_FLASH
+    effort = str(raw.get("effort", "medium"))
+    if provider_env == "claude-cli":
+        # Same coercion as Gemini. Effort defaults to high here because plan
+        # usage has no per-call price; a project's own config.yaml still wins.
+        if architect_model == OPUS:
+            architect_model = OPUS_5_6
+        if builder_model == SONNET:
+            builder_model = OPUS_5_6
+        if not has_project_effort:
+            effort = "high"
 
     return OrchestratorConfig(
         root=root,
@@ -133,7 +147,7 @@ def load_config(root: Path, overrides: dict) -> OrchestratorConfig:
         dashboard_enabled=raw.get("dashboard_enabled", True),
         architect_model=architect_model,
         builder_model=builder_model,
-        effort=str(raw.get("effort", "medium")),
+        effort=effort,
         context_depth=int(raw.get("context_depth", 1)),
         # Absent key → None → the built-in allowlist. An explicit `[]` in
         # config.yaml is honoured as "no shell".
@@ -157,7 +171,12 @@ def cmd_init(args, root: Path) -> None:
     if root.exists() and any(p for p in root.iterdir() if not p.name.startswith(".")):
         context = Orchestrator.scan_existing_project(root)
 
-    orch.init_project(args.goal, stack=getattr(args, "stack", ""), context=context)
+    try:
+        orch.init_project(args.goal, stack=getattr(args, "stack", ""), context=context)
+    except RuntimeError as e:
+        # A missing CLI or a bad credential is for the human to fix: print the
+        # reason, not a traceback.
+        sys.exit(f"\n  ✖ {e}\n")
     session = orch.store.read_session()
     if session.get("opus_call_count", 0) > 0:
         plan_preview = orch.store.read_master_plan()[:2000]
@@ -294,6 +313,10 @@ def _prompt_models(provider: str) -> tuple[str, str] | None:
         return None
     rec_a, rec_b = str(pair["architect"]), str(pair["builder"])
     all_models = [str(m) for m in pair["all"]]  # type: ignore[union-attr]
+    if len(all_models) == 1:
+        # Nothing to choose — a menu of four identical options helps nobody.
+        print(f"  ✔ Model: {rec_a} plans and builds")
+        return rec_a, rec_b
 
     choice = questionary.select(
         "  Models?",
@@ -323,6 +346,19 @@ def _prompt_models(provider: str) -> tuple[str, str] | None:
     if builder is None:
         return None
     return architect, builder
+
+
+def _check_claude_cli() -> bool:
+    """Check that `claude` is installed and signed in to a plan; say if not."""
+    from .providers.claude_cli import ClaudeCLIClient
+
+    try:
+        ClaudeCLIClient().ensure_signed_in()
+    except RouterError as e:
+        print(f"\n  ✖ {e}\n")
+        return False
+    print("  ✔ claude CLI found, signed in to your Claude plan. No API key needed.\n")
+    return True
 
 
 def _persist_config(root: Path, **values) -> None:
@@ -460,7 +496,7 @@ def cmd_configure(args, root: Path) -> None:
 
     provider = questionary.select(
         "  Provider?",
-        choices=["anthropic", "vertex", "google", "mock"],
+        choices=["anthropic", "vertex", "google", "claude-cli", "mock"],
         default="anthropic",
     ).ask()
     if provider is None:
@@ -517,6 +553,10 @@ def cmd_configure(args, root: Path) -> None:
             f"VERTEX_PROJECT_ID={project_id}",
             f"VERTEX_REGION={region}",
         ]
+
+    elif provider == "claude-cli":
+        if not _check_claude_cli():
+            return
 
     elif provider == "mock":
         mock_mode = questionary.select(
@@ -655,12 +695,14 @@ def cmd_wizard(root: Path) -> None:
         and not os.environ.get("VERTEX_PROJECT_ID")
         and not os.environ.get("GEMINI_API_KEY")
         and not os.environ.get("GOOGLE_API_KEY")
+        # claude-cli has no key to look for: the CLI holds its own sign-in.
+        and (os.environ.get("PROVIDER") or "").lower() != "claude-cli"
     )
     if _needs_configure:
         print("  No credentials found.\n")
         provider = questionary.select(
             "  Provider?",
-            choices=["anthropic", "vertex", "google", "mock"],
+            choices=["anthropic", "vertex", "google", "claude-cli", "mock"],
             default="anthropic",
         ).ask()
         if provider is None:
@@ -722,6 +764,10 @@ def cmd_wizard(root: Path) -> None:
             ]
             os.environ["VERTEX_PROJECT_ID"] = project_id
             os.environ["VERTEX_REGION"] = region
+
+        elif provider == "claude-cli":
+            if not _check_claude_cli():
+                return
 
         elif provider == "mock":
             mock_mode = questionary.select(
@@ -893,9 +939,13 @@ def _wizard_new_goal(root: Path, has_code: bool) -> None:
         root, {"budget_limit": budget, "approval_mode": approval_mode}
     )
     orch = Orchestrator(config)
-    orch.init_project(
-        goal=goal, stack=stack, context=context, protected=protected
-    )
+    try:
+        orch.init_project(
+            goal=goal, stack=stack, context=context, protected=protected
+        )
+    except RuntimeError as e:
+        print(f"\n  ✖ {e}\n")
+        return
     _run_with_tui(orch)
 
 

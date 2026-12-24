@@ -49,6 +49,7 @@ from ..providers.router import (
     SONNET,
     AuthError,
     ModelConversation,
+    ProviderUnavailableError,
     RouterConfig,
     RouterError,
     ToolResultMessage,
@@ -247,6 +248,7 @@ class Orchestrator:
         return RouterConfig(
             max_tokens=max_tokens,
             thinking_budget=params["thinking_budget"],
+            effort=self.config.effort,
         )
 
     @staticmethod
@@ -647,6 +649,12 @@ class Orchestrator:
             log.error("authentication failed on turn %d: %s", turn, e)
             self._discard_unapproved_writes()
             self._abort(f"Authentication failed — {e}")
+            return False
+        except ProviderUnavailableError as e:
+            # Same reasoning: a missing CLI does not appear on the next retry.
+            log.error("provider unavailable on turn %d: %s", turn, e)
+            self._discard_unapproved_writes()
+            self._abort(str(e))
             return False
         except RouterError as e:
             log.error("router error on turn %d: %s", turn, e)
