@@ -415,6 +415,14 @@ class TestPlanLimits:
         call_model("x", OPUS_5_6)
         assert len(fake.calls) == 2
 
+    @pytest.mark.parametrize("windows", [None, [], {"five_hour": None}, {"five_hour": {}}])
+    def test_tolerates_an_unfamiliar_usage_report(self, fake, windows):
+        info = {"overageStatus": "allowed", "unifiedWindows": windows}
+        claude_cli.ClaudeCLIClient()._watch_plan(
+            [{"type": "rate_limit_event", "rate_limit_info": info}, {"type": "rate_limit_event"}]
+        )
+        assert claude_cli.ClaudeCLIClient._plan_full is None
+
     def test_run_stops_instead_of_spending_task_retries(self, fake, seeded_store):
         fake.replies(error("You've hit your limit", 429))
         cfg = load_config(seeded_store.root, {})

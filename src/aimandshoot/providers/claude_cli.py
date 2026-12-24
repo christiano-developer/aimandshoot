@@ -319,6 +319,8 @@ class ClaudeCLIClient:
                 continue  # the CLI stops by itself at the limit
             windows = info.get("unifiedWindows")
             for name, window in (windows if isinstance(windows, dict) else {}).items():
+                if not isinstance(window, dict):
+                    continue
                 used = _number(window.get("utilization")) or 0
                 if used >= PLAN_STOP_AT:
                     self._plan_is_full(
