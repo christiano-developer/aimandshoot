@@ -543,7 +543,8 @@ class ModelConversation:
 
     Providers: "anthropic" / "vertex" / "mock" share the messages.create path
     (tool_use / tool_result content blocks); "google" / "vertex-gemini" use
-    generate_content (function_call parts / function_response parts).
+    generate_content (function_call parts / function_response parts);
+    "claude-cli" exchanges JSON replies with the local CLI (see claude_cli.py).
     """
 
     def __init__(
@@ -571,6 +572,9 @@ class ModelConversation:
         )
         self._history: list = []  # provider-native messages / contents
         self._anthropic_cached = False
+        if self.provider == "claude-cli":
+            _check_cli_model(model)
+            self._cli = self._client.conversation(model, self.config)
 
     # -- public ---------------------------------------------------------
 
@@ -578,6 +582,9 @@ class ModelConversation:
         self, prompt_text: str, cached_blocks: Optional[list] = None
     ) -> RouterResponse:
         """Send the opening user prompt and return the first response."""
+        if self.provider == "claude-cli":
+            return self._cli.start("".join(cached_blocks or []) + (prompt_text or ""))
+
         if self.provider in ("google", "vertex-gemini"):
             from google.genai import types
 
@@ -607,6 +614,9 @@ class ModelConversation:
 
     def send_tool_results(self, results: list[ToolResultMessage]) -> RouterResponse:
         """Answer the model's pending tool calls and return its next response."""
+        if self.provider == "claude-cli":
+            return self._cli.send_tool_results(results)
+
         if self.provider in ("google", "vertex-gemini"):
             from google.genai import types
 

@@ -20,12 +20,15 @@ from aimandshoot.providers.router import (
     OPUS,
     OPUS_5_6,
     AuthError,
+    ModelConversation,
     ProviderUnavailableError,
     RouterConfig,
     RouterError,
+    ToolResultMessage,
     _resolve_provider,
     call_model,
 )
+from aimandshoot.tools.schemas import builder_tool_schemas
 
 FAKE = '''#!{python}
 import json, os, sys, time
@@ -68,6 +71,12 @@ def result(text="ok", **over) -> dict:
         **over,
     }
     return {"stdout": json.dumps([{"type": "system", "subtype": "init"}, event])}
+
+
+def reply(text="", *calls, **over) -> dict:
+    """A structured reply: text plus (name, input) tool calls."""
+    calls = [{"name": n, "input": i} for n, i in calls]
+    return result(structured_output={"text": text, "tool_calls": calls}, **over)
 
 
 def error(message, status=None, **over) -> dict:
@@ -178,6 +187,111 @@ class TestCallModel:
         cwd = Path(fake.calls[0]["cwd"])
         assert cwd != project.resolve()
         assert list(cwd.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# ModelConversation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def convo(fake) -> ModelConversation:
+    return ModelConversation(OPUS_5_6, config=RouterConfig(tools=builder_tool_schemas()))
+
+
+class TestConversation:
+    def test_tool_calls_then_final_text(self, fake, convo):
+        fake.replies(
+            reply("Reading.", ("read_file", {"path": "a.py"}), ("list_files", {})),
+            reply("<task_result>done</task_result>"),
+        )
+        r1 = convo.start("the task", cached_blocks=["stable "])
+        assert [(c.id, c.name, c.input) for c in r1.tool_calls] == [
+            ("call_1", "read_file", {"path": "a.py"}),
+            ("call_2", "list_files", {}),
+        ]
+        assert r1.stop_reason == "tool_use"
+
+        r2 = convo.send_tool_results(
+            [
+                ToolResultMessage("call_1", "read_file", 'x = "é"\n\ty'),
+                ToolResultMessage("call_2", "list_files", "nope", is_error=True),
+            ]
+        )
+        assert (r2.text, r2.tool_calls, r2.stop_reason) == (
+            "<task_result>done</task_result>",
+            [],
+            "end_turn",
+        )
+
+        first, second = (c["stdin"] for c in fake.calls)
+        assert first == "stable the task"
+        assert second.startswith("stable the task")
+        # Replayed in order, with file content verbatim so str_replace can match it.
+        order = [
+            '"name": "read_file"',
+            "tool result: call_1 read_file (ok)\nx = \"é\"\n\ty",
+            "tool result: call_2 list_files (error)\nnope",
+            "end of transcript",
+        ]
+        positions = [second.index(part) for part in order]
+        assert positions == sorted(positions)
+
+    def test_call_ids_stay_unique_across_steps(self, fake, convo):
+        fake.replies(reply("", ("list_files", {})))
+        first = convo.start("t").tool_calls[0].id
+        second = convo.send_tool_results([ToolResultMessage(first, "list_files", "-")])
+        assert (first, second.tool_calls[0].id) == ("call_1", "call_2")
+
+    def test_marker_differs_per_conversation(self, fake):
+        marks = {ModelConversation(OPUS_5_6)._cli._mark for _ in range(5)}
+        assert len(marks) == 5
+
+    def test_sends_the_tool_schemas(self, fake, convo):
+        fake.replies(reply("hi"))
+        convo.start("t")
+        (call,) = fake.calls
+        schema = json.loads(flag(call, "--json-schema"))
+        names = [a["properties"]["name"]["const"] for a in schema["properties"]["tool_calls"]["items"]["anyOf"]]
+        assert names == [t["name"] for t in builder_tool_schemas()]
+        assert "DENY BY DEFAULT" in flag(call, "--system-prompt")
+        assert flag(call, "--tools") == ""  # the CLI itself still has none
+
+    @pytest.mark.parametrize(
+        "bad,why",
+        [
+            (result("I will now read it"), "not valid JSON"),
+            (result("[]"), "not a JSON object"),
+            (reply(""), "neither text nor tool calls"),
+            (result(structured_output={"text": "", "tool_calls": [{"name": "x"}]}), "name and an input"),
+            (result(structured_output={"text": 1, "tool_calls": []}), "text must be a string"),
+            (result("{", stop_reason="max_tokens"), "cut off"),
+            (
+                {**result("", is_error=True, subtype="error_max_structured_output_retries"), "exit": 1},
+                "not valid JSON",
+            ),
+        ],
+    )
+    def test_asks_again_after_a_bad_reply(self, fake, convo, bad, why):
+        fake.replies(bad, reply("fine"))
+        r = convo.start("t")
+        assert (r.text, r.retries) == ("fine", 1)
+        assert (r.output_tokens, r.cost) == (80, 0.025)  # both attempts counted
+        assert why in fake.calls[1]["stdin"]
+
+        # The discarded reply is gone from the transcript afterwards.
+        convo.send_tool_results([])
+        assert why not in fake.calls[2]["stdin"]
+
+    def test_accepts_json_returned_as_text(self, fake, convo):
+        fake.replies(result(json.dumps({"text": "hi", "tool_calls": []})))
+        assert convo.start("t").text == "hi"
+
+    def test_gives_up_after_repeated_bad_replies(self, fake, convo):
+        fake.replies(result("not json"))
+        with pytest.raises(RouterError, match="3 unusable replies"):
+            convo.start("t")
+        assert len(fake.calls) == 3
 
 
 # ---------------------------------------------------------------------------
