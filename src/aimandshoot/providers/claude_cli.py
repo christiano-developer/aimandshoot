@@ -10,7 +10,11 @@ directory. aimandshoot executes every tool itself, behind its own guards.
 What keeps this on the plan rather than on paid API usage:
   - every ANTHROPIC_* variable and the CLAUDE_CODE_USE_* cloud switches are
     removed from the child's environment;
-  - `claude auth status` must report a plan sign-in before the first call.
+  - `claude auth status` must report a plan sign-in before the first call;
+  - the plan's limits are watched. An account with extra usage turned on does
+    not stop at its limit: the CLI carries on and bills credits. The CLI reports
+    how full the plan is with every reply, so the next call is refused just
+    before that point.
 The login itself is never read, logged or stored — only the CLI touches it.
 
 Tool use: `claude -p` cannot hand raw tool calls to its caller, so a
@@ -28,17 +32,23 @@ Flag choices, verified against CLI 2.1.358:
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import json
 import os
+import re
 import secrets
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
 from ..log import get_logger
 from .router import (
+    _RETRYABLE_STATUS,
     AuthError,
     ProviderUnavailableError,
     RouterConfig,
@@ -46,6 +56,8 @@ from .router import (
     RouterResponse,
     ToolCall,
     ToolResultMessage,
+    UsageLimitError,
+    _backoff,
     calculate_cost,
 )
 
@@ -85,6 +97,27 @@ Tools:
 #: How often to ask again after a reply that does not fit the schema.
 MAX_BAD_REPLIES = 2
 
+#: A timed-out call is tried again this many times. Each one can take
+#: cli_timeout seconds and has already used plan tokens.
+MAX_TIMEOUT_RETRIES = 1
+
+#: Stop once a plan window is this full, if the account would go on to paid
+#: extra usage. The gap to 100% is room for the call that crosses the line.
+PLAN_STOP_AT = 0.95
+
+#: The CLI's wording when a plan limit is hit, for errors without a status.
+_LIMIT_TEXT = re.compile(
+    r"usage limit|hit your .{0,20}limit|out of (extra )?usage", re.IGNORECASE
+)
+
+
+class _Transient(Exception):
+    """A failed run that is worth repeating."""
+
+
+class _TimedOut(_Transient):
+    pass
+
 
 class _BadReply(Exception):
     """The model's reply was not a usable {text, tool_calls} object."""
@@ -102,6 +135,7 @@ class CLIResult:
     cost: float  # list-price estimate; nothing is billed on a plan
     stop_reason: str
     structured: object = None  # parsed --json-schema output, when requested
+    retries: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +179,9 @@ class ClaudeCLIClient:
 
     # Sign-in checks that passed, by binary path — once per process is enough.
     _signed_in: ClassVar[set[str]] = set()
+    # (reset time, reason) once the plan has no room left. Shared by all
+    # clients: each builder turn makes a new one, but there is one plan.
+    _plan_full: ClassVar[tuple[float, str] | None] = None
 
     def __init__(self) -> None:
         binary = shutil.which("claude")
@@ -163,7 +200,7 @@ class ClaudeCLIClient:
     ) -> RouterResponse:
         """Single-shot text completion (the router's call_model path)."""
         result = self._run(prompt, model, config)
-        return to_response(result, model)
+        return to_response(result, model, retries=result.retries)
 
     def conversation(self, model: str, config: RouterConfig) -> CLIConversation:
         return CLIConversation(self, model, config)
@@ -236,34 +273,79 @@ class ClaudeCLIClient:
         ]  # fmt: skip
         if schema is not None:
             argv += ["--json-schema", json.dumps(schema)]
-        try:
-            proc = subprocess.run(
-                argv,
-                check=False,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=child_env(),
-                cwd=neutral_cwd(),
-                timeout=config.cli_timeout,
-            )
-        except subprocess.TimeoutExpired as e:
-            raise RouterError(
-                f"`claude -p` gave no answer within {config.cli_timeout:.0f}s."
-            ) from e
-        return self._parse(proc.stdout, proc.stderr, proc.returncode, model)
+        timeouts = 0
+        for attempt in range(config.max_retries + 1):
+            self._check_plan()
+            try:
+                stdout, stderr, code = _communicate(argv, prompt, config.cli_timeout)
+                result = self._parse(stdout, stderr, code, model)
+                result.retries = attempt
+                return result
+            except _Transient as e:
+                log.warning("claude-cli attempt %d failed: %s", attempt + 1, e)
+                last_error = e
+                timeouts += isinstance(e, _TimedOut)
+                if timeouts > MAX_TIMEOUT_RETRIES:
+                    break
+                if attempt < config.max_retries:
+                    _backoff(attempt, config.base_backoff, reason="claude_cli")
+        raise RouterError(
+            f"`claude -p` failed after {attempt + 1} attempts. Last error: {last_error}"
+        ) from last_error
+
+    # -- plan limits ----------------------------------------------------
+
+    def _check_plan(self) -> None:
+        """Refuse the call while the plan is known to have no room left."""
+        full = ClaudeCLIClient._plan_full
+        if full and time.time() < full[0]:
+            raise UsageLimitError(_limit_message(full[1], full[0]))
+        ClaudeCLIClient._plan_full = None
+
+    def _watch_plan(self, events: list[dict]) -> None:
+        """Note from the CLI's rate_limit_event whether another call is safe.
+
+        The call that produced the event is already paid for, so its answer is
+        still used; it is the next one that gets refused."""
+        for event in events:
+            info = event.get("rate_limit_info")
+            if event.get("type") != "rate_limit_event" or not isinstance(info, dict):
+                continue
+            resets = _number(info.get("resetsAt")) or time.time() + 3600
+            if info.get("isUsingOverage"):
+                self._plan_is_full(resets, "calls are now billed as paid extra usage")
+                continue
+            if not str(info.get("overageStatus")).startswith("allowed"):
+                continue  # the CLI stops by itself at the limit
+            windows = info.get("unifiedWindows")
+            for name, window in (windows if isinstance(windows, dict) else {}).items():
+                used = _number(window.get("utilization")) or 0
+                if used >= PLAN_STOP_AT:
+                    self._plan_is_full(
+                        _number(window.get("resetsAt")) or resets,
+                        f"the {name.replace('_', '-')} window is {used:.0%} used, and "
+                        "this account goes on to paid extra usage at 100%",
+                    )
+
+    @staticmethod
+    def _plan_is_full(resets: float, reason: str) -> None:
+        current = ClaudeCLIClient._plan_full
+        if current is None or resets > current[0]:
+            ClaudeCLIClient._plan_full = (resets, reason)
+
+    # -- output ---------------------------------------------------------
 
     def _parse(
         self, stdout: str, stderr: str, returncode: int, model: str
     ) -> CLIResult:
-        event = _result_event(stdout)
+        events = _events(stdout)
+        self._watch_plan(events)
+        event = next((e for e in reversed(events) if e.get("type") == "result"), None)
         if event is None:
             detail = (stderr.strip() or stdout.strip() or "no output")[-400:]
-            raise RouterError(
-                f"`claude -p` exited with code {returncode} and no result: {detail}"
-            )
+            if _LIMIT_TEXT.search(detail):
+                raise UsageLimitError(_limit_message(detail))
+            raise _Transient(f"exit code {returncode} and no result: {detail}")
         # The CLI gave up on getting schema-valid output. That is a bad reply to
         # retry (and tokens to count), not a provider error.
         bad_output = "structured_output" in str(event.get("subtype"))
@@ -290,14 +372,20 @@ class ClaudeCLIClient:
             structured=event.get("structured_output"),
         )
 
-    def _error(self, event: dict) -> RouterError:
+    def _error(self, event: dict) -> Exception:
         """Turn an is_error result into the exception the engine acts on."""
         message = str(event.get("result") or event.get("subtype") or "unknown error")
         status = event.get("api_error_status")
         if event.get("api_error") == "no_credential" or status in (401, 403):
             self._signed_in.discard(self.binary)
             return AuthError(f"claude CLI: {message}  {_SIGN_IN_HINT}")
-        return RouterError(f"claude CLI error ({status or 'no status'}): {message}")
+        # A 429 has already outlasted the CLI's own retries. On a plan that is
+        # the usage limit, and repeating the call cannot help.
+        if status == 429 or _LIMIT_TEXT.search(message):
+            return UsageLimitError(_limit_message(message))
+        if status is None or status in _RETRYABLE_STATUS:
+            return _Transient(f"{status or 'no status'}: {message}")
+        return RouterError(f"claude CLI error ({status}): {message}")
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +509,8 @@ class CLIConversation:
             cache_read_tokens=sum(r.cache_read_tokens for r in spent),
             cost=sum(r.cost for r in spent),
         )
-        response = to_response(total, self._model, retries=len(spent) - 1)
+        retries = len(spent) - 1 + sum(r.retries for r in spent)
+        response = to_response(total, self._model, retries=retries)
         response.tool_calls = tool_calls
         return response
 
@@ -508,17 +597,74 @@ def to_response(result: CLIResult, model: str, retries: int = 0) -> RouterRespon
     )
 
 
-def _result_event(stdout: str) -> dict | None:
-    """The `result` event from the CLI's JSON, or None if there isn't one."""
+_running: set[subprocess.Popen] = set()
+
+
+def _communicate(argv: list[str], prompt: str, timeout: float) -> tuple[str, str, int]:
+    """Run the CLI to completion, never leaving it behind.
+
+    It gets its own process group so that a timeout also kills anything it
+    started, not just the parent."""
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=child_env(),
+        cwd=neutral_cwd(),
+        start_new_session=True,
+    )
+    _running.add(proc)
+    try:
+        stdout, stderr = proc.communicate(prompt, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise _TimedOut(f"no answer within {timeout:.0f}s") from e
+    finally:
+        # Also reached on Ctrl+C, which the child's own group does not receive.
+        if proc.poll() is None:
+            _kill(proc)
+            proc.communicate()
+        _running.discard(proc)
+    return stdout, stderr, proc.returncode
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+@atexit.register
+def _kill_running() -> None:
+    """Quitting the TUI abandons the engine thread mid-call; without this the
+    CLI would finish the call, and use plan tokens, for nobody."""
+    for proc in list(_running):
+        _kill(proc)
+
+
+def _limit_message(detail: str, resets: float | None = None) -> str:
+    when = ""
+    if resets:
+        when = time.strftime(" It resets %a %d %b at %H:%M.", time.localtime(resets))
+    return (
+        f"Claude plan usage limit: {detail}.{when} Stopped rather than use paid "
+        "credits. Run `aimandshoot start` to resume once the limit resets."
+    )
+
+
+def _events(stdout: str) -> list[dict]:
+    """The CLI's JSON output as a list of events; [] if it is not JSON."""
     try:
         data = json.loads(stdout)
     except ValueError:
-        return None
-    events = data if isinstance(data, list) else [data]
-    for event in reversed(events):
-        if isinstance(event, dict) and event.get("type") == "result":
-            return event
-    return None
+        return []
+    return [e for e in (data if isinstance(data, list) else [data]) if isinstance(e, dict)]
+
+
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def _int(value) -> int:

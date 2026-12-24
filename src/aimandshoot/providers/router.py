@@ -248,6 +248,10 @@ class ProviderUnavailableError(RouterError):
     """
 
 
+class UsageLimitError(ProviderUnavailableError):
+    """The Claude plan behind PROVIDER=claude-cli has no usage left for now."""
+
+
 _AUTH_STATUS = {401, 403}
 
 

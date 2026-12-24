@@ -38,6 +38,8 @@ from ..prompts.assembler import AssemblerConfig, assemble_opus_replan_prompt, as
 from ..state.audit import (
     BudgetExceededError,
     enforce_budget,
+    format_cost,
+    get_session_cost,
     record_turn_cost,
 )
 from ..ui.dashboard import Dashboard
@@ -388,10 +390,12 @@ class Orchestrator:
             response.cost,
             response.cache_write_tokens,
             response.cache_read_tokens,
+            estimated=response.cost_is_estimate,
         )
 
         self.dashboard.print(
-            f"[bold]Architect plan received.[/bold] Cost: ${response.cost:.4f}"
+            f"[bold]Architect plan received.[/bold] Cost: "
+            f"{format_cost(response.cost, response.cost_is_estimate)}"
         )
         self.dashboard.stop()
         self._apply_init_plan(response.text)
@@ -463,6 +467,7 @@ class Orchestrator:
             turn=session.get("turn", 0),
             opus_call_count=session.get("opus_call_count", 0),
             session_cost=usage.get("total_cost", 0.0),
+            cost_estimated=get_session_cost(self.store).estimated,
         )
 
     def _sync_dashboard_plan(self) -> None:
@@ -897,6 +902,7 @@ class Orchestrator:
             response.cost,
             response.cache_write_tokens,
             response.cache_read_tokens,
+            estimated=response.cost_is_estimate,
         )
 
         # Show replan summary in TUI status panel
@@ -974,11 +980,18 @@ class Orchestrator:
             response.cost,
             response.cache_write_tokens,
             response.cache_read_tokens,
+            estimated=response.cost_is_estimate,
         )
         sc = self.store.read_session()["token_usage"]["total_cost"]
         self.dashboard.update_cost(session_cost=sc, turn_cost=response.cost)
+        input_tokens = response.input_tokens
+        if response.cost_is_estimate:
+            # The claude CLI caches nearly the whole prompt, so the uncached
+            # count alone reads "2 in" however much was sent.
+            input_tokens += response.cache_write_tokens + response.cache_read_tokens
+            self.dashboard.update_status(cost_estimated=True)
         self.dashboard.update_status(
-            input_tokens=response.input_tokens,
+            input_tokens=input_tokens,
             output_tokens=response.output_tokens,
         )
 

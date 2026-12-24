@@ -10,11 +10,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
 from aimandshoot.cli import load_config
+from aimandshoot.engine.orchestrator import Orchestrator
 from aimandshoot.providers import claude_cli
 from aimandshoot.providers.router import (
     OPUS,
@@ -25,12 +28,15 @@ from aimandshoot.providers.router import (
     RouterConfig,
     RouterError,
     ToolResultMessage,
+    UsageLimitError,
     _resolve_provider,
     call_model,
 )
+from aimandshoot.state.audit import format_cost_report, get_session_cost, record_turn_cost
 from aimandshoot.tools.schemas import builder_tool_schemas
+from aimandshoot.ui.dashboard import DashboardState, render_status_plain
 
-FAKE = '''#!{python}
+FAKE = '''#!{python} -IS
 import json, os, sys, time
 from pathlib import Path
 home = Path({home!r})
@@ -44,6 +50,10 @@ with (home / "calls.jsonl").open("a") as f:
 replies = json.loads((home / "replies.json").read_text())
 n = len((home / "calls.jsonl").read_text().splitlines()) - 1
 reply = replies[min(n, len(replies) - 1)]
+if reply.get("child"):  # a grandchild that outlives us unless the group is killed
+    import subprocess
+    p = subprocess.Popen(["sleep", "60"])
+    (home / "child.pid").write_text(str(p.pid))
 time.sleep(reply.get("sleep", 0))
 sys.stdout.write(reply["stdout"])
 sys.stderr.write(reply.get("stderr", ""))
@@ -111,6 +121,9 @@ def fake(tmp_path, monkeypatch) -> FakeClaude:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PROVIDER", "claude-cli")
     monkeypatch.setattr(claude_cli.ClaudeCLIClient, "_signed_in", set())
+    monkeypatch.setattr(claude_cli.ClaudeCLIClient, "_plan_full", None)
+    monkeypatch.setattr("aimandshoot.providers.router._backoff", lambda *a, **k: None)
+    monkeypatch.setattr(claude_cli, "_backoff", lambda *a, **k: None)
     monkeypatch.setattr("aimandshoot.providers.router.time.sleep", lambda s: None)
     f = FakeClaude(home)
     f.auth(**SIGNED_IN)
@@ -295,6 +308,141 @@ class TestConversation:
 
 
 # ---------------------------------------------------------------------------
+# Timeouts and retries
+# ---------------------------------------------------------------------------
+
+
+def gone(pid: int) -> bool:
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class TestRetries:
+    @pytest.mark.parametrize("status", [500, 529, None])
+    def test_transient_errors_are_retried(self, fake, status):
+        fake.replies(error("Overloaded", status), result("ok"))
+        r = call_model("x", OPUS_5_6)
+        assert (r.text, r.retries) == ("ok", 1)
+
+    def test_a_crash_is_retried_then_reported(self, fake):
+        fake.replies({"stdout": "", "stderr": "segfault", "exit": 139})
+        with pytest.raises(RouterError, match="after 3 attempts.*139.*segfault"):
+            call_model("x", OPUS_5_6, config=RouterConfig(max_retries=2))
+        assert len(fake.calls) == 3
+
+    def test_a_rejected_request_is_not_retried(self, fake):
+        fake.replies(error("prompt is too long", 400))
+        with pytest.raises(RouterError, match="too long"):
+            call_model("x", OPUS_5_6)
+        assert len(fake.calls) == 1
+
+    def test_timeout_kills_the_process_group_and_retries_once(self, fake):
+        fake.replies({**result(), "sleep": 60, "child": True})
+        with pytest.raises(RouterError, match="after 2 attempts.*no answer within"):
+            call_model("x", OPUS_5_6, config=RouterConfig(cli_timeout=1.5))
+        assert len(fake.calls) == 2
+        assert all(gone(c["pid"]) for c in fake.calls)
+        assert gone(int((fake.home / "child.pid").read_text()))
+        assert not claude_cli._running
+
+
+# ---------------------------------------------------------------------------
+# Plan limits
+# ---------------------------------------------------------------------------
+
+
+def limits(reply_: dict, five_hour=0.1, overage="allowed", using=False, resets=None) -> dict:
+    """Add the CLI's rate_limit_event to a reply."""
+    resets = resets or time.time() + 3600
+    event = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "allowed",
+            "resetsAt": resets,
+            "overageStatus": overage,
+            "isUsingOverage": using,
+            "unifiedWindows": {"five_hour": {"utilization": five_hour, "resetsAt": resets}},
+        },
+    }
+    return {**reply_, "stdout": json.dumps([event, *json.loads(reply_["stdout"])])}
+
+
+class TestPlanLimits:
+    @pytest.mark.parametrize(
+        "reply_",
+        [
+            error("You've hit your limit · resets 3pm", 429),
+            error("You've hit your session limit"),
+            {"stdout": "", "stderr": "Claude usage limit reached", "exit": 1},
+        ],
+    )
+    def test_a_limit_stops_without_retrying(self, fake, reply_):
+        fake.replies(reply_)
+        with pytest.raises(UsageLimitError, match="plan usage limit.*rather than use paid"):
+            call_model("x", OPUS_5_6)
+        assert len(fake.calls) == 1
+
+    def test_stops_before_paid_extra_usage_starts(self, fake):
+        fake.replies(limits(result("last answer"), five_hour=0.96))
+        assert call_model("x", OPUS_5_6).text == "last answer"
+        with pytest.raises(UsageLimitError, match="five-hour window is 96% used.*resets"):
+            ModelConversation(OPUS_5_6).start("x")  # a different client, same plan
+        assert len(fake.calls) == 1
+
+    def test_stops_when_extra_usage_is_already_in_use(self, fake):
+        fake.replies(limits(result(), five_hour=1.0, using=True))
+        call_model("x", OPUS_5_6)
+        with pytest.raises(UsageLimitError, match="paid extra usage"):
+            call_model("x", OPUS_5_6)
+        assert len(fake.calls) == 1
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"five_hour": 0.9},  # room left
+            {"five_hour": 0.99, "overage": "rejected"},  # the CLI stops by itself
+            {"five_hour": 0.99, "resets": time.time() - 5},  # already reset
+        ],
+    )
+    def test_carries_on_when_safe(self, fake, kwargs):
+        fake.replies(limits(result(), **kwargs))
+        call_model("x", OPUS_5_6)
+        call_model("x", OPUS_5_6)
+        assert len(fake.calls) == 2
+
+    def test_run_stops_instead_of_spending_task_retries(self, fake, seeded_store):
+        fake.replies(error("You've hit your limit", 429))
+        cfg = load_config(seeded_store.root, {})
+        seeded_store.write_current_task("do it")
+        orch = Orchestrator(cfg)
+        orch.dashboard = MagicMock()
+        assert orch._execute_turn() is False
+        session = seeded_store.read_session()
+        assert session["status"] == "error"
+        assert not session.get("retry_counts")
+        assert "usage limit" in orch.dashboard.session_ended.call_args[0][0]
+
+
+class TestEstimatedCost:
+    def test_marked_everywhere_it_is_shown(self, plan_store):
+        record_turn_cost(plan_store, 1, OPUS_5_6, 2, 40, 0.0125, estimated=True)
+        report = format_cost_report(get_session_cost(plan_store))
+        assert "≈$0.0125" in report and "not billed" in report
+        state = DashboardState(session_cost=0.0125, cost_estimated=True)
+        assert "≈$0.0125" in render_status_plain(state)
+
+    def test_real_costs_are_not_marked(self, plan_store):
+        record_turn_cost(plan_store, 1, OPUS, 2, 40, 0.0125)
+        report = format_cost_report(get_session_cost(plan_store))
+        assert "$0.0125" in report and "≈" not in report
+
+
+# ---------------------------------------------------------------------------
 # Setup errors
 # ---------------------------------------------------------------------------
 
@@ -346,11 +494,6 @@ class TestSetupErrors:
         with pytest.raises(ProviderUnavailableError, match=f"cannot run '{OPUS}'.*{OPUS_5_6}"):
             call_model("x", OPUS)
         assert fake.calls == []
-
-    def test_crash_without_json(self, fake):
-        fake.replies({"stdout": "", "stderr": "segfault", "exit": 139})
-        with pytest.raises(RouterError, match="139.*segfault"):
-            call_model("x", OPUS_5_6)
 
 
 # ---------------------------------------------------------------------------

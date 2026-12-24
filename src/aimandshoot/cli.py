@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from . import __version__
 from .state.audit import (
     format_audit_events,
+    format_cost,
     format_cost_report,
     get_session_cost,
     query_audit,
@@ -210,7 +211,7 @@ def cmd_status(args, root: Path) -> None:
     print(f"  Turn         : {session.get('turn', 0)}")
     print(f"  Active phase : {session.get('active_phase', '—')}")
     print(f"  Architect calls: {session.get('opus_call_count', 0)}")
-    print(f"  Session cost : ${sc.total_cost:.4f}")
+    print(f"  Session cost : {format_cost(sc.total_cost, sc.estimated)}")
     print()
     subplan_texts = {p: store.read_subplan(p) for p in store.list_subplans()}
     phases = parse_plan_for_dashboard(
@@ -414,7 +415,7 @@ def detect_project_state(root: Path) -> str:
 
 def _describe_session(root: Path) -> str:
     """The session card: what is here, how far it got, what it cost."""
-    from .state.audit import get_session_cost
+    from .state.audit import format_cost, get_session_cost
 
     store = PlanStore(root)
     session = store.read_session()
@@ -434,10 +435,10 @@ def _describe_session(root: Path) -> str:
         total += len(boxes)
         done += sum(1 for b in boxes if b == "x")
 
-    cost = get_session_cost(store).total_cost
+    sc = get_session_cost(store)
     lines = [
         f'  Found an aimandshoot session here: "{goal}"',
-        f"  turn {session.get('turn', 0)}  ·  ${cost:.2f} spent  ·  "
+        f"  turn {session.get('turn', 0)}  ·  {format_cost(sc.total_cost, sc.estimated, 2)} spent  ·  "
         f"status {session.get('status', 'unknown')}",
     ]
     if total:

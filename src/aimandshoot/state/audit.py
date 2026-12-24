@@ -77,6 +77,7 @@ class SessionCost:
     turns: list[TurnCost]
     total_cache_write_tokens: int = 0
     total_cache_read_tokens: int = 0
+    estimated: bool = False  # some of the cost was never charged (plan usage)
 
 
 @dataclass
@@ -105,12 +106,14 @@ def record_turn_cost(
     cost: float,
     cache_write_tokens: int = 0,
     cache_read_tokens: int = 0,
+    estimated: bool = False,
 ) -> None:
     """
     Record token usage for one model call.
 
     Writes to session.json (running totals) and audit.jsonl (event log).
     Called by the orchestrator after every successful model call.
+    `estimated` marks a cost that is a list-price equivalent, not a charge.
     """
     store.add_token_usage(
         model,
@@ -130,6 +133,7 @@ def record_turn_cost(
             "cost": cost,
             "cache_write_tokens": cache_write_tokens,
             "cache_read_tokens": cache_read_tokens,
+            **({"cost_estimated": True} if estimated else {}),
         },
     )
 
@@ -171,6 +175,7 @@ def get_session_cost(store: PlanStore) -> SessionCost:
         turns=turns,
         total_cache_write_tokens=total_cw,
         total_cache_read_tokens=total_cr,
+        estimated=any(e.get("cost_estimated") for e in turn_events),
     )
 
 
@@ -288,6 +293,11 @@ def format_audit_events(events: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_cost(amount: float, estimated: bool = False, digits: int = 4) -> str:
+    """A dollar amount, marked with ≈ when it is an estimate."""
+    return f"{'≈' if estimated else ''}${amount:.{digits}f}"
+
+
 def format_cost_report(sc: SessionCost) -> str:
     """
     Format a SessionCost as a human-readable cost report for the CLI.
@@ -299,7 +309,12 @@ def format_cost_report(sc: SessionCost) -> str:
         f"  Total output      : {sc.total_output_tokens:,} tokens",
         f"  Cache writes      : {sc.total_cache_write_tokens:,} tokens",
         f"  Cache reads       : {sc.total_cache_read_tokens:,} tokens",
-        f"  Total cost        : ${sc.total_cost:.4f}",
+        f"  Total cost        : {format_cost(sc.total_cost, sc.estimated)}",
+        *(
+            ["  ≈ is an estimate at API list prices — Claude plan calls are not billed."]
+            if sc.estimated
+            else []
+        ),
         "",
         "  By model:",
     ]
