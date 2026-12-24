@@ -7,6 +7,7 @@ Supports providers, configured via .env or config.yaml:
   PROVIDER=vertex      → uses AnthropicVertex with GCP project + region
   PROVIDER=google      → uses google-genai direct (GEMINI_API_KEY, or GOOGLE_API_KEY)
   PROVIDER=vertex-gemini → uses google-genai via Vertex
+  PROVIDER=claude-cli  → runs the local `claude -p` on your Claude plan (no API key)
 
 Vertex AI auth uses Google Application Default Credentials (ADC).
 Run once on your machine: gcloud auth application-default login
@@ -60,12 +61,14 @@ log = get_logger(__name__)
 
 SONNET = "claude-sonnet-4-6"
 OPUS = "claude-opus-4-6"
+# Served through the local claude CLI (PROVIDER=claude-cli) only.
+OPUS_5_6 = "claude-opus-5-6"
 # Docs (2026-07): gemini-3.5-flash is the recommended agentic/coding model;
 # 3.1 Pro has no stable alias yet — the served ID is the -preview one.
 GEMINI_3_5_FLASH = "gemini-3.5-flash"
 GEMINI_3_1_PRO = "gemini-3.1-pro-preview"
 
-VALID_MODELS = {SONNET, OPUS, GEMINI_3_5_FLASH, GEMINI_3_1_PRO}
+VALID_MODELS = {SONNET, OPUS, OPUS_5_6, GEMINI_3_5_FLASH, GEMINI_3_1_PRO}
 
 # Per-provider model menus: the recommended architect/builder pair and the
 # full set of valid IDs. A session routes every call through ONE provider,
@@ -83,6 +86,7 @@ PROVIDER_MODELS: dict[str, dict[str, object]] = {
         "builder": GEMINI_3_5_FLASH,
         "all": [GEMINI_3_1_PRO, GEMINI_3_5_FLASH],
     },
+    "claude-cli": {"architect": OPUS_5_6, "builder": OPUS_5_6, "all": [OPUS_5_6]},
 }
 
 # ---------------------------------------------------------------------------
@@ -113,6 +117,9 @@ def effort_params(effort: str) -> dict:
 _PRICING: dict[str, dict[str, float]] = {
     SONNET: {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30},
     OPUS: {"input": 15.00, "output": 75.00, "cache_write": 18.75, "cache_read": 1.50},
+    # Only an estimate: claude-cli runs on a plan. The CLI writes 1-hour cache
+    # entries, hence the 2x write rate.
+    OPUS_5_6: {"input": 4.00, "output": 20.00, "cache_write": 8.00, "cache_read": 0.20},
     # Gemini implicit caching has no write premium — only a discounted read
     # rate for cached prefix tokens. ≤200k-token tier for 3.1 Pro Preview.
     GEMINI_3_5_FLASH: {"input": 1.50, "output": 9.00, "cache_read": 0.15},
@@ -167,12 +174,15 @@ class RouterResponse:
     cost: float
     retries: int
     stop_reason: str
-    provider: str  # "anthropic" | "vertex" | "google" | "vertex-gemini" | "mock"
+    provider: str  # "anthropic" | "vertex" | "google" | "vertex-gemini" | "claude-cli" | "mock"
     cache_write_tokens: int = 0  # tokens written to cache this request
     cache_read_tokens: int = 0  # tokens read from cache this request
     # Tool calls the model requested this turn (native function calling).
     # Non-empty ⇒ the caller must answer via ModelConversation.send_tool_results.
     tool_calls: list = field(default_factory=list)
+    # True when `cost` is a list-price equivalent rather than money spent
+    # (claude-cli runs on a plan, which has no per-call charge).
+    cost_is_estimate: bool = False
 
 
 @dataclass
@@ -184,6 +194,12 @@ class RouterConfig:
     max_retries: int = MAX_RETRIES
     base_backoff: float = BASE_BACKOFF
     timeout: float = 120.0
+    # claude-cli only. Separate from `timeout`: one `claude -p` call covers
+    # start-up, thinking and the CLI's own API retries, so 120s is too short.
+    cli_timeout: float = 600.0
+    # claude-cli only: passed as --effort. The other providers express effort
+    # through max_tokens / thinking_budget.
+    effort: str | None = None
     system_prompt: Optional[str] = None
     # Extended-thinking token budget (effort "high"). None disables thinking.
     # Anthropic: sent as thinking={"type": "enabled", "budget_tokens": N};
@@ -223,6 +239,17 @@ class AuthError(RouterError):
     credential. (A live run once burned three retries plus an architect
     escalation on a 401 before quitting with the reason off-screen.)
     """
+
+
+class ProviderUnavailableError(RouterError):
+    """The provider cannot serve this run at all — e.g. a missing CLI.
+
+    Like AuthError, it stops the run: retrying or replanning cannot help.
+    """
+
+
+class UsageLimitError(ProviderUnavailableError):
+    """The Claude plan behind PROVIDER=claude-cli has no usage left for now."""
 
 
 _AUTH_STATUS = {401, 403}
@@ -270,7 +297,7 @@ def call_model(
 
     Provider resolution order:
       1. Explicit `provider` argument
-      2. PROVIDER env var
+      2. PROVIDER env var (the only way to select "claude-cli")
       3. If ANTHROPIC_API_KEY is set → "anthropic"
       4. If GOOGLE_API_KEY is set → "google"
       5. If VERTEX_PROJECT_ID is set → "vertex"
@@ -281,7 +308,8 @@ def call_model(
         model:         One of SONNET, OPUS, GEMINI_3_5_FLASH, or GEMINI_3_1_PRO.
         config:        Optional router configuration overrides.
         api_key:       Anthropic API key (provider=anthropic only).
-        provider:      "anthropic", "vertex", "google", "vertex-gemini", or "mock".
+        provider:      "anthropic", "vertex", "google", "vertex-gemini",
+                       "claude-cli", or "mock".
         cached_blocks: List of stable text strings to send as cached content
                        blocks before prompt_text. Each block gets a
                        cache_control breakpoint. Anthropic only — ignored
@@ -309,6 +337,11 @@ def call_model(
         vertex_region,
         timeout=config.timeout,
     )
+
+    if resolved_provider == "claude-cli":
+        _check_cli_model(model)
+        full_prompt = "".join(cached_blocks or []) + prompt_text
+        return client.call(full_prompt, model, config)
 
     last_error: Optional[Exception] = None
     retries = 0
@@ -514,7 +547,8 @@ class ModelConversation:
 
     Providers: "anthropic" / "vertex" / "mock" share the messages.create path
     (tool_use / tool_result content blocks); "google" / "vertex-gemini" use
-    generate_content (function_call parts / function_response parts).
+    generate_content (function_call parts / function_response parts);
+    "claude-cli" exchanges JSON replies with the local CLI (see claude_cli.py).
     """
 
     def __init__(
@@ -542,6 +576,9 @@ class ModelConversation:
         )
         self._history: list = []  # provider-native messages / contents
         self._anthropic_cached = False
+        if self.provider == "claude-cli":
+            _check_cli_model(model)
+            self._cli = self._client.conversation(model, self.config)
 
     # -- public ---------------------------------------------------------
 
@@ -549,6 +586,9 @@ class ModelConversation:
         self, prompt_text: str, cached_blocks: Optional[list] = None
     ) -> RouterResponse:
         """Send the opening user prompt and return the first response."""
+        if self.provider == "claude-cli":
+            return self._cli.start("".join(cached_blocks or []) + (prompt_text or ""))
+
         if self.provider in ("google", "vertex-gemini"):
             from google.genai import types
 
@@ -578,6 +618,9 @@ class ModelConversation:
 
     def send_tool_results(self, results: list[ToolResultMessage]) -> RouterResponse:
         """Answer the model's pending tool calls and return its next response."""
+        if self.provider == "claude-cli":
+            return self._cli.send_tool_results(results)
+
         if self.provider in ("google", "vertex-gemini"):
             from google.genai import types
 
@@ -797,9 +840,10 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     """Determine which provider to use."""
     if explicit:
         p = explicit.lower()
-        if p not in ("anthropic", "vertex", "mock", "google", "vertex-gemini"):
+        if p not in ("anthropic", "vertex", "mock", "google", "vertex-gemini", "claude-cli"):
             raise RouterError(
-                f"Unknown provider '{explicit}'. Use 'anthropic', 'vertex', 'mock', 'google', or 'vertex-gemini'."
+                f"Unknown provider '{explicit}'. Use 'anthropic', 'vertex', 'mock', 'google', "
+                "'vertex-gemini', or 'claude-cli'."
             )
         return p
 
@@ -808,7 +852,7 @@ def _resolve_provider(explicit: Optional[str]) -> str:
     if env == "mock":
         return "mock"
 
-    if env in ("anthropic", "vertex", "google", "vertex-gemini"):
+    if env in ("anthropic", "vertex", "google", "vertex-gemini", "claude-cli"):
         return env
 
     if os.environ.get("ANTHROPIC_API_KEY"):
@@ -822,9 +866,22 @@ def _resolve_provider(explicit: Optional[str]) -> str:
         return "vertex"
 
     raise RouterError(
-        "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, PROVIDER=google, PROVIDER=vertex-gemini "
-        "or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / GEMINI_API_KEY / VERTEX_PROJECT_ID."
+        "Cannot determine provider. Set PROVIDER=anthropic, PROVIDER=vertex, PROVIDER=google, PROVIDER=vertex-gemini, "
+        "PROVIDER=claude-cli or PROVIDER=mock in .env, or set ANTHROPIC_API_KEY / GEMINI_API_KEY / VERTEX_PROJECT_ID."
     )
+
+
+def _check_cli_model(model: str) -> None:
+    """Refuse a model the claude CLI provider does not offer.
+
+    A config.yaml written for another provider names that provider's models;
+    say so here instead of letting the CLI fail on an unknown ID."""
+    allowed = PROVIDER_MODELS["claude-cli"]["all"]
+    if model not in allowed:  # type: ignore[operator]
+        raise ProviderUnavailableError(
+            f"PROVIDER=claude-cli cannot run '{model}'. Set architect_model and "
+            f"builder_model in config.yaml to: {', '.join(allowed)}"  # type: ignore[arg-type]
+        )
 
 
 def _build_client(
@@ -862,6 +919,11 @@ def _build_client(
         except Exception:
             pass
         return SmartMockClient(plan_store=_ps)
+
+    if provider == "claude-cli":
+        from .claude_cli import ClaudeCLIClient
+
+        return ClaudeCLIClient()
 
     if provider in ("google", "vertex-gemini"):
         try:

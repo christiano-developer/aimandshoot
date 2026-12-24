@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`PROVIDER=claude-cli` runs aimandshoot on a Claude plan, with no API key.** Model calls go
+  through the local `claude` CLI (`claude -p`, `claude-opus-5-6`, high effort). The CLI is used
+  only as a model: its tools, hooks, MCP servers and `CLAUDE.md` are off, tool calls come back as
+  schema-checked JSON, and aimandshoot runs them behind its own guards. Paid credentials are
+  removed from the CLI's environment and sign-ins billed as API usage are refused. A plan limit
+  stops the run without using up task retries, and accounts with extra usage enabled are stopped
+  at 95% of a limit, before paid credits start. Costs from this provider are shown as `≈$`
+  estimates in the TUI and in `status` and `cost`.
+
+### Fixed
+- `aimandshoot init` and the wizard print the reason when the architect call fails, instead of a
+  traceback.
+
 ### Security
 - **Builder shell commands now run under kernel confinement (macOS seatbelt).** The allowlist
   added below bounds *which* commands run; it cannot bound what they *do*, because `npm test`

@@ -15,6 +15,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..state.audit import format_cost
 
 # Severity tags a caller may lead with; anything else renders dim.
 _SEVERITY_RE = re.compile(r"\[(?:bold\s+)?(?:red|yellow|green)\]")
@@ -29,6 +30,7 @@ class DashboardState:
     output_tokens: int = 0
     turn_cost: float = 0.0
     session_cost: float = 0.0
+    cost_estimated: bool = False  # plan usage: shown as ≈$, never charged
     budget_limit: float = 10.0
     opus_call_count: int = 0
     retry_count: int = 0
@@ -68,6 +70,7 @@ class Dashboard:
         opus_call_count=None,
         retry_count=None,
         status=None,
+        cost_estimated=None,
     ):
         with self._lock:
             if turn is not None:
@@ -90,6 +93,8 @@ class Dashboard:
                 self.state.retry_count = retry_count
             if status is not None:
                 self.state.status = status
+            if cost_estimated is not None:
+                self.state.cost_estimated = cost_estimated
         self._push_status()
 
     def update_plan(self, phases=None, active_phase=None, active_task=None):
@@ -175,8 +180,9 @@ class Dashboard:
             f"   [dim]architect[/dim] {s.opus_call_count}"
             f"   [dim]retries[/dim] {s.retry_count}\n"
             f"  [dim]tokens[/dim] {s.input_tokens:,} in · {s.output_tokens:,} out"
-            f"   [dim]turn[/dim] ${s.turn_cost:.4f}"
-            f"   [dim]session[/dim] [bold]${s.session_cost:.4f}[/bold]"
+            f"   [dim]turn[/dim] {format_cost(s.turn_cost, s.cost_estimated)}"
+            f"   [dim]session[/dim] "
+            f"[bold]{format_cost(s.session_cost, s.cost_estimated)}[/bold]"
             f"   [dim]budget[/dim] {bar} ${s.budget_limit:.2f}"
             f"   [dim]left[/dim] [{rem_color}]${remaining:.4f}[/{rem_color}]"
         )
@@ -273,7 +279,8 @@ def render_status_plain(state: DashboardState) -> str:
     return (
         f"[Turn {state.turn}] {state.model} | {state.operation}\n"
         f"  Tokens: {state.input_tokens:,} in / {state.output_tokens:,} out\n"
-        f"  Cost: ${state.session_cost:.4f} / ${state.budget_limit:.2f} "
+        f"  Cost: {format_cost(state.session_cost, state.cost_estimated)} / "
+        f"${state.budget_limit:.2f} "
         f"(${remaining:.4f} remaining)"
     )
 
